@@ -369,6 +369,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: docs
 
       - name: Wait for artifact propagation
@@ -378,10 +379,10 @@ jobs:
         # named github-pages"), which kills an otherwise healthy run.
         run: |
           for attempt in $(seq 1 12); do
-            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" \
+            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages-${{ github.run_attempt }}" \
               --jq '.total_count' 2>/dev/null || echo 0)
             if [ "${count:-0}" -ge 1 ]; then
-              echo "github-pages artifact visible (attempt $attempt)"
+              echo "github-pages-${{ github.run_attempt }} artifact visible (attempt $attempt)"
               exit 0
             fi
             echo "artifact not visible yet (attempt $attempt/12); retrying in 5s"
@@ -398,5 +399,6 @@ jobs:
         # deploy-pages@v4, not the one-shot artifact lookup above.
         uses: actions/deploy-pages@v4
         with:
+          artifact_name: github-pages-${{ github.run_attempt }}
           timeout: 600000
           error_count: 10
