@@ -26,6 +26,7 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
 
     permissions:
+      actions: read   # poll the artifact list in "Wait for artifact propagation"
       pages: write
       id-token: write
 
@@ -45,6 +46,26 @@ jobs:
         with:
           name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
           path: docs
+
+      - name: Wait for artifact propagation
+        # deploy-pages@v4 looks up the artifact once, immediately after
+        # upload. GitHub's artifact API is eventually consistent and can
+        # briefly report 0 artifacts, which kills an otherwise healthy run.
+        run: |
+          for attempt in $(seq 1 12); do
+            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages-${{ github.run_id }}-${{ github.run_attempt }}" \
+              --jq '.total_count' 2>/dev/null || echo 0)
+            if [ "${count:-0}" -ge 1 ]; then
+              echo "github-pages-${{ github.run_id }}-${{ github.run_attempt }} artifact visible (attempt $attempt)"
+              exit 0
+            fi
+            echo "artifact not visible yet (attempt $attempt/12); retrying in 5s"
+            sleep 5
+          done
+          echo "::error::github-pages artifact never became visible after upload"
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Deploy to GitHub Pages
         id: deployment
