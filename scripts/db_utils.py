@@ -261,8 +261,7 @@ CREATE TABLE IF NOT EXISTS relations (
     relation_type_v3 TEXT,
     related_title TEXT,
     related_type TEXT,
-    FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE,
-    FOREIGN KEY (related_anime_id) REFERENCES anime(id) ON DELETE CASCADE
+    FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS recommendations (
@@ -562,6 +561,32 @@ CREATE TABLE IF NOT EXISTS reviews (
     except Exception:
         pass
 
+    # relations.related_anime_id must not FK to anime: manga/manhwa related
+    # titles are not in the anime table and were silently dropped.
+    try:
+        fks = conn.execute("PRAGMA foreign_key_list(relations)").fetchall()
+        if any(row[3] == "related_anime_id" for row in fks):
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("""CREATE TABLE relations_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                anime_id INTEGER NOT NULL,
+                related_anime_id INTEGER NOT NULL,
+                relation_type TEXT NOT NULL,
+                relation_type_v2 TEXT,
+                relation_type_v3 TEXT,
+                related_title TEXT,
+                related_type TEXT,
+                FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE
+            )""")
+            conn.execute("""INSERT INTO relations_new (id, anime_id, related_anime_id, relation_type, relation_type_v2, relation_type_v3, related_title, related_type)
+                            SELECT id, anime_id, related_anime_id, relation_type, relation_type_v2, relation_type_v3, related_title, related_type FROM relations""")
+            conn.execute("DROP TABLE relations")
+            conn.execute("ALTER TABLE relations_new RENAME TO relations")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_relations_anime ON relations(anime_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_relations_related ON relations(related_anime_id)")
+            conn.execute("PRAGMA foreign_keys=ON")
+    except Exception:
+        pass
 
 def init_fts(db_path: str) -> sqlite3.Connection:
     conn = connect_db(db_path)
