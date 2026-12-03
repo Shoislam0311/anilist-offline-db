@@ -259,6 +259,8 @@ CREATE TABLE IF NOT EXISTS relations (
     relation_type TEXT NOT NULL,
     relation_type_v2 TEXT,
     relation_type_v3 TEXT,
+    related_title TEXT,
+    related_type TEXT,
     FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE,
     FOREIGN KEY (related_anime_id) REFERENCES anime(id) ON DELETE CASCADE
 );
@@ -538,6 +540,8 @@ CREATE TABLE IF NOT EXISTS reviews (
         ("airing_schedule", "media_id", "INTEGER"),
         ("relations", "relation_type_v2", "TEXT"),
         ("relations", "relation_type_v3", "TEXT"),
+        ("relations", "related_title", "TEXT"),
+        ("relations", "related_type", "TEXT"),
         ("external_links", "id", "INTEGER"), ("external_links", "type", "TEXT"),
         ("streaming_episodes", "url", "TEXT"),
         ("tags", "is_general_spoiler", "INTEGER DEFAULT 0"),
@@ -981,13 +985,15 @@ def upsert_relations(conn: sqlite3.Connection, anime_id: int, relations_data: di
         node = edge.get("node") or {}
         related_id = node.get("id")
         rel_type = edge.get("relationType")
+        rel_title = (node.get("title") or {}).get("romaji")
+        rel_node_type = node.get("type")
         if related_id and rel_type:
             try:
                 if has_v2 and has_v3:
                     conn.execute("""
-                        INSERT INTO relations (anime_id, related_anime_id, relation_type, relation_type_v2, relation_type_v3)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (anime_id, related_id, rel_type, edge.get("relationTypeV2"), edge.get("relationTypeV3")))
+                        INSERT INTO relations (anime_id, related_anime_id, relation_type, relation_type_v2, relation_type_v3, related_title, related_type)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (anime_id, related_id, rel_type, edge.get("relationTypeV2"), edge.get("relationTypeV3"), rel_title, rel_node_type))
                 else:
                     conn.execute("""
                         INSERT INTO relations (anime_id, related_anime_id, relation_type)

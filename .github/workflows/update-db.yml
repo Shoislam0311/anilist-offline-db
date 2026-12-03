@@ -17,6 +17,7 @@ name: Update AniList Database
 
 on:
   schedule:
+    - cron: '0 */6 * * *'  # Every 6h -> rails + updatedAt sweep
     - cron: '0 4 * * *'    # Daily 04:00 UTC -> rails + catalog-wide updatedAt sweep
     - cron: '0 16 * * *'   # Intraday 16:00 UTC -> schedule-window reconciliation only
   workflow_dispatch:
