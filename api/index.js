@@ -475,6 +475,11 @@ function pick(obj, sels, fragments, variables) {
   for (const s of sels) {
     const key = s.alias?.value || s.name.value;
     if (s.name.value === '__typename') { out[key] = obj.__typename || 'Media'; continue; }
+    // Genres come from the anime_genres child mapping; keep them when the
+    // base projection runs after the children (otherwise they become null).
+    if (s.name.value === 'genres' && Array.isArray(obj.genres) && obj.genres.length) {
+      out[key] = obj.genres; continue;
+    }
     const sub = s.selectionSet ? collectSelections(s, fragments) : null;
     // Media connections served from raw shard JSON need normalization:
     // derive nodes, honor page/perPage/sort + filters, map versioned enums,
