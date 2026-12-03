@@ -232,6 +232,17 @@ jobs:
           rm -rf docs/api/shards
           df -h / | tail -1
 
+      - name: Checkpoint + vacuum database (valid single-file SQLite)
+        run: |
+          python - <<'PY'
+          import sqlite3
+          c = sqlite3.connect('data/anilist.db')
+          c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+          c.execute('VACUUM')
+          c.close()
+          print('checkpointed + vacuumed')
+          PY
+
       - name: Compress database archives
         run: |
           gzip -k -f data/anilist.db
