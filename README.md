@@ -107,6 +107,35 @@ curl -sS -H "Content-Type: application/json" \
 
 `TURSO_REQUIRED=1` disables the JSON-shard fallback — the server reads only the SQLite file (indexed, ~8 ms queries, low RAM). The Python CLI (`scripts/cli.py`) uses the same DB.
 
+### Use as an npm package
+
+```bash
+npm install anilist-offline-db
+```
+
+The package is small; the **postinstall downloads the latest `anilist.db.gz` (~480 MB)** to `~/.cache/anilist-offline-db/anilist.db` (or `$ANILIST_DB_PATH`). Set `ANILIST_SKIP_DB_DOWNLOAD=1` to use an existing DB.
+
+```js
+import { openDb, getMedia, search, getRelations, getRecommendations } from 'anilist-offline-db';
+
+const db = openDb();
+console.log(await getMedia(21, db));
+console.log(await search('cowboy bebop', 10, db));
+console.log(await getRelations(21, db));
+console.log(await getRecommendations(21, db));
+```
+
+CLI:
+
+```bash
+npx anilist-offline-db get 21
+npx anilist-offline-db search "cowboy bebop"
+npx anilist-offline-db relations 21
+npx anilist-offline-db recommendations 21
+```
+
+The DB is a daily snapshot (03:00/21:00 UTC); the package always installs the latest release.
+
 ### CLI Tool
 
 ```bash

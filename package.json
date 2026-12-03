@@ -1,13 +1,27 @@
 {
   "name": "anilist-offline-db",
-  "private": true,
+  "version": "1.0.0",
+  "private": false,
   "type": "module",
-  "main": "api/index.js",
+  "main": "index.js",
+  "bin": {
+    "anilist-offline-db": "bin/cli.js"
+  },
+  "files": [
+    "api/",
+    "server.js",
+    "index.js",
+    "scripts/install-db.js",
+    "bin/",
+    "README.md",
+    "package.json"
+  ],
   "scripts": {
     "test": "node scripts/test_api.mjs",
     "dev": "node scripts/dev_server.mjs",
     "probe": "node scripts/probe.mjs",
-    "start": "node --max-old-space-size=460 server.js"
+    "start": "node --max-old-space-size=460 server.js",
+    "postinstall": "node scripts/install-db.js"
   },
   "engines": {
     "node": ">=18"
