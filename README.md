@@ -43,7 +43,7 @@ curl -X POST https://graphql.aniraku.tech/ \
 - **Airing Schedule** - Next episode air dates for currently airing anime
 - **Studios** - Animation studios with main studio indicator
 - **All Languages** - Titles in Romaji, English, Native Japanese + alternative titles
-- **Daily Updates** - Automated GitHub Actions workflow runs daily
+- **Daily Updates** - Automated GitHub Actions workflow runs daily at 03:00 and 21:00 UTC
 - **Incremental Updates** - Only fetches anime modified since last run
 - **Full Backfill** - Manual `fetch_mode=full` dispatch rebuilds the complete AniList catalog (date-banded walks, split automatically around AniList's 5000-entry page-depth cap)
 - **Crash Recovery** - Resumes from checkpoint if interrupted
@@ -72,17 +72,40 @@ Visit the web UI: `https://shoislam0311.github.io/anilist-offline-db/`
 }
 ```
 
-### Download the Database
+### Download the Database (SQLite)
 
-Download from [Releases](https://github.com/Shoislam0311/anilist-offline-db/releases) or build locally.
+The release includes `anilist.db.gz` — a single SQLite file with the full anime catalog, FTS5 indexes, relations, recommendations, characters, staff, airing schedule, and stats.
 
 ```bash
-# SQLite
-sqlite3 anilist.db "SELECT title_romaji, average_score FROM anime ORDER BY popularity DESC LIMIT 10;"
-
-# JSON
-cat anilist.json | jq '.anime[:3] | .[].title_romaji'
+# Download the latest release asset (~480 MB compressed, ~1.7 GB uncompressed)
+curl -L -o anilist.db.gz https://github.com/Shoislam0311/anilist-offline-db/releases/latest/download/anilist.db.gz
+gunzip -f anilist.db.gz      # -> anilist.db
 ```
+
+Query it directly with `sqlite3`:
+
+```bash
+sqlite3 anilist.db "SELECT title_romaji, average_score, episodes, status FROM anime ORDER BY popularity DESC LIMIT 10;"
+sqlite3 anilist.db "SELECT name FROM anime_fts WHERE anime_fts MATCH 'cowboy bebop' LIMIT 5;"
+sqlite3 anilist.db "SELECT related_title, related_type, relation_type FROM relations WHERE anime_id = 21;"
+```
+
+The DB is a **daily snapshot** built at **03:00 and 21:00 UTC**. Popularity/favourites are as of the build; relations include non-anime related titles (`related_title`/`related_type`) so the mirror matches the official API 1:1.
+
+### Run the GraphQL server locally (no shards)
+
+```bash
+npm install
+TURSO_URL="file:$PWD/anilist.db" TURSO_AUTH_TOKEN=local TURSO_REQUIRED=1 PORT=4401 node server.js
+```
+
+```bash
+curl -sS -H "Content-Type: application/json" \
+  -d '{"query":"{ Media(id: 21) { title { romaji } relations { edges { node { title { romaji } } } } }"}' \
+  http://127.0.0.1:4401/
+```
+
+`TURSO_REQUIRED=1` disables the JSON-shard fallback — the server reads only the SQLite file (indexed, ~8 ms queries, low RAM). The Python CLI (`scripts/cli.py`) uses the same DB.
 
 ### CLI Tool
 
@@ -178,7 +201,7 @@ The workflow will automatically:
 | `anime_characters` | Character roles per anime |
 | `voice_actors` | Japanese voice actors |
 | `character_voice_actors` | VA-character associations |
-| `relations` | Anime-anime relations (sequel, prequel, etc.) |
+| `relations` | Anime-anime relations (sequel, prequel, etc.; stores related title/type for non-anime entries) |
 | `recommendations` | Anime recommendations with ratings |
 | `airing_schedule` | Upcoming episode air dates |
 | `external_links` | External site links (Crunchyroll, MAL, etc.) |
