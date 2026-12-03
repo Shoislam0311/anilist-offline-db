@@ -17,9 +17,8 @@ name: Update AniList Database
 
 on:
   schedule:
-    - cron: '0 */6 * * *'  # Every 6h -> rails + updatedAt sweep
-    - cron: '0 4 * * *'    # Daily 04:00 UTC -> rails + catalog-wide updatedAt sweep
-    - cron: '0 16 * * *'   # Intraday 16:00 UTC -> schedule-window reconciliation only
+    - cron: '0 3 * * *'    # Daily 03:00 UTC -> rails + catalog-wide updatedAt sweep
+    - cron: '0 21 * * *'   # Daily 21:00 UTC -> schedule-window reconciliation only
   workflow_dispatch:
     inputs:
       fetch_mode:
@@ -71,7 +70,7 @@ jobs:
         id: mode
         run: |
           MODE="${{ inputs.fetch_mode || 'daily' }}"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 16 * * *" ]; then MODE="schedule"; fi
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 21 * * *" ]; then MODE="schedule"; fi
           echo "mode=$MODE" >> $GITHUB_OUTPUT
 
       - name: Restore database cache (runners are ephemeral)
