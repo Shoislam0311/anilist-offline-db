@@ -1681,7 +1681,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
     add('staff', `SELECT ast.anime_id, ast.staff_id, ast.edge_id, ast.role, ast.sort_order, s.* FROM anime_staff ast JOIN staff s ON s.id = ast.staff_id WHERE ast.anime_id IN (${q}) ORDER BY ast.anime_id, ast.sort_order, ast.rowid`, ids);
   }
   if (children.includes('recommendations')) {
-    add('recommendations', `SELECT id, anime_id, recommended_anime_id, rating, user_rating FROM recommendations WHERE anime_id IN (${q}) ORDER BY rating DESC, rowid`, ids);
+    add('recommendations', `SELECT id, anime_id, recommended_anime_id, rating, user_rating, recommended_title, recommended_type AS recommended_node_type FROM recommendations WHERE anime_id IN (${q}) ORDER BY rating DESC, rowid`, ids);
   }
   if (children.includes('rankings')) {
     add('rankings', `SELECT anime_id, rank_id, rank, type, format, year, season, all_time, context FROM rankings WHERE anime_id IN (${q}) ORDER BY rank, rowid`, ids);
@@ -1896,7 +1896,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
             node: {
               __typename: 'Recommendation', id: r.id, rating: r.rating, userRating: r.user_rating || null,
               media: { __typename: 'Media', id: r.anime_id },
-              mediaRecommendation: null, // patched after nested fetch
+              mediaRecommendation: (r.recommended_title || r.recommended_node_type) ? { __typename: 'Media', id: r.recommended_anime_id, type: r.recommended_node_type || 'ANIME', title: { __typename: 'MediaTitle', romaji: r.recommended_title || null, english: null, native: null, userPreferred: r.recommended_title || null } } : null, // patched after nested fetch
             },
           })),
           nodes: [],

@@ -270,8 +270,9 @@ CREATE TABLE IF NOT EXISTS recommendations (
     recommended_anime_id INTEGER NOT NULL,
     rating INTEGER,
     user_rating TEXT,
-    FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE,
-    FOREIGN KEY (recommended_anime_id) REFERENCES anime(id) ON DELETE CASCADE
+    recommended_title TEXT,
+    recommended_type TEXT,
+    FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS airing_schedule (
@@ -541,6 +542,8 @@ CREATE TABLE IF NOT EXISTS reviews (
         ("relations", "relation_type_v3", "TEXT"),
         ("relations", "related_title", "TEXT"),
         ("relations", "related_type", "TEXT"),
+        ("recommendations", "recommended_title", "TEXT"),
+        ("recommendations", "recommended_type", "TEXT"),
         ("external_links", "id", "INTEGER"), ("external_links", "type", "TEXT"),
         ("streaming_episodes", "url", "TEXT"),
         ("tags", "is_general_spoiler", "INTEGER DEFAULT 0"),
@@ -584,6 +587,30 @@ CREATE TABLE IF NOT EXISTS reviews (
             conn.execute("ALTER TABLE relations_new RENAME TO relations")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_relations_anime ON relations(anime_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_relations_related ON relations(related_anime_id)")
+            conn.execute("PRAGMA foreign_keys=ON")
+    except Exception:
+        pass
+
+    # recommendations.recommended_anime_id must not FK to anime (manga recs).
+    try:
+        fks = conn.execute("PRAGMA foreign_key_list(recommendations)").fetchall()
+        if any(row[3] == "recommended_anime_id" for row in fks):
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("""CREATE TABLE recommendations_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                anime_id INTEGER NOT NULL,
+                recommended_anime_id INTEGER NOT NULL,
+                rating INTEGER,
+                user_rating TEXT,
+                recommended_title TEXT,
+                recommended_type TEXT,
+                FOREIGN KEY (anime_id) REFERENCES anime(id) ON DELETE CASCADE
+            )""")
+            conn.execute("""INSERT INTO recommendations_new (id, anime_id, recommended_anime_id, rating, user_rating, recommended_title, recommended_type)
+                            SELECT id, anime_id, recommended_anime_id, rating, user_rating, recommended_title, recommended_type FROM recommendations""")
+            conn.execute("DROP TABLE recommendations")
+            conn.execute("ALTER TABLE recommendations_new RENAME TO recommendations")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_recommendations_anime ON recommendations(anime_id)")
             conn.execute("PRAGMA foreign_keys=ON")
     except Exception:
         pass
@@ -1038,12 +1065,14 @@ def upsert_recommendations(conn: sqlite3.Connection, anime_id: int, recommendati
         rec_id = rec.get("id")
         rating = node.get("rating")
         user_rating = node.get("userRating")
+        rec_title = (rec.get("title") or {}).get("romaji")
+        rec_type = rec.get("type")
         if rec_id:
             try:
                 conn.execute("""
-                    INSERT INTO recommendations (anime_id, recommended_anime_id, rating, user_rating)
-                    VALUES (?, ?, ?, ?)
-                """, (anime_id, rec_id, rating, user_rating))
+                    INSERT INTO recommendations (anime_id, recommended_anime_id, rating, user_rating, recommended_title, recommended_type)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (anime_id, rec_id, rating, user_rating, rec_title, rec_type))
             except Exception:
                 pass
 
