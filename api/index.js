@@ -1672,7 +1672,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
     add('studios', `SELECT ast.anime_id, ast.edge_id, ast.is_main, s.id, s.name, s.is_animation_studio, s.site_url, s.favourites FROM anime_studios ast JOIN studios s ON s.id = ast.studio_id WHERE ast.anime_id IN (${q}) ORDER BY ast.favourite_order, ast.rowid`, ids);
   }
   if (children.includes('relations')) {
-    add('relations', `SELECT anime_id, related_anime_id, relation_type, related_title, related_type AS related_node_type FROM relations WHERE anime_id IN (${q}) ORDER BY rowid`, ids);
+    add('relations', `SELECT anime_id, related_anime_id, relation_type FROM relations WHERE anime_id IN (${q}) ORDER BY rowid`, ids);
   }
   if (children.includes('characters') || children.includes('characterPreview')) {
     add('characters', `SELECT ac.anime_id, ac.character_id, ac.edge_id, ac.role, ac.sort_order, ac.favourite_order, c.* FROM anime_characters ac JOIN characters c ON c.id = ac.character_id WHERE ac.anime_id IN (${q}) ORDER BY ac.anime_id, CASE ac.role WHEN 'MAIN' THEN 0 ELSE 1 END, ac.sort_order, ac.rowid`, ids);
@@ -1681,7 +1681,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
     add('staff', `SELECT ast.anime_id, ast.staff_id, ast.edge_id, ast.role, ast.sort_order, s.* FROM anime_staff ast JOIN staff s ON s.id = ast.staff_id WHERE ast.anime_id IN (${q}) ORDER BY ast.anime_id, ast.sort_order, ast.rowid`, ids);
   }
   if (children.includes('recommendations')) {
-    add('recommendations', `SELECT id, anime_id, recommended_anime_id, rating, user_rating, recommended_title, recommended_type AS recommended_node_type FROM recommendations WHERE anime_id IN (${q}) ORDER BY rating DESC, rowid`, ids);
+    add('recommendations', `SELECT id, anime_id, recommended_anime_id, rating, user_rating FROM recommendations WHERE anime_id IN (${q}) ORDER BY rating DESC, rowid`, ids);
   }
   if (children.includes('rankings')) {
     add('rankings', `SELECT anime_id, rank_id, rank, type, format, year, season, all_time, context FROM rankings WHERE anime_id IN (${q}) ORDER BY rank, rowid`, ids);
@@ -1814,10 +1814,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
             relationTypeV2: r.relation_type_v2,
             relationTypeV3: r.relation_type_v3,
           }, relVersion), isMainStudio: false,
-          node: mediaMap.get(r.related_anime_id) || ((r.related_title || r.related_node_type) ? {
-            __typename: 'Media', id: r.related_anime_id, type: r.related_node_type || 'ANIME',
-            title: { __typename: 'MediaTitle', romaji: r.related_title || null, english: null, native: null, userPreferred: r.related_title || null },
-          } : null),
+          node: mediaMap.get(r.related_anime_id) || null,
         });
       }
       for (const m of items) m.relations = { __typename: 'MediaConnection', edges: tmp.get(m.id) || [] };
@@ -1896,7 +1893,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
             node: {
               __typename: 'Recommendation', id: r.id, rating: r.rating, userRating: r.user_rating || null,
               media: { __typename: 'Media', id: r.anime_id },
-              mediaRecommendation: (r.recommended_title || r.recommended_node_type) ? { __typename: 'Media', id: r.recommended_anime_id, type: r.recommended_node_type || 'ANIME', title: { __typename: 'MediaTitle', romaji: r.recommended_title || null, english: null, native: null, userPreferred: r.recommended_title || null } } : null, // patched after nested fetch
+              mediaRecommendation: null, // patched after nested fetch
             },
           })),
           nodes: [],
