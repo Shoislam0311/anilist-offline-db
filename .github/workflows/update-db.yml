@@ -93,7 +93,11 @@ jobs:
             exit 0
           fi
           echo "Cache missed: downloading anilist.db.gz from $TAG (~380MB)..."
-          gh release download "$TAG" -p "anilist.db.gz" -O data/anilist.db.gz
+          if ! gh release download "$TAG" -p "anilist.db.gz" -O data/anilist.db.gz; then
+            echo "No DB asset in $TAG; starting from an empty DB"
+            rm -f data/anilist.db.gz
+            exit 0
+          fi
           gunzip -f data/anilist.db.gz
           ls -lh data/anilist.db
           python -c "import sys; sys.path.insert(0,'scripts'); from db_utils import connect_db; print('rows:', connect_db('data/anilist.db').execute('SELECT COUNT(*) FROM anime').fetchone()[0])"
