@@ -3103,4 +3103,10 @@ export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex,
 // airing/search query is warm (cold parse measured ~4 s).
 export async function warmup() {
   await Promise.allSettled([getSearchIndex(), getScheduleIndex()]);
+  // Precompute the default airing page in the background so the first
+  // client request is warm too. Runs after listen, so a hang can't block
+  // startup; any error is swallowed by the caller's .catch.
+  try {
+    await execute('query { Page(page:1, perPage:25) { airingSchedules { id } } }', {}, null);
+  } catch { /* best effort */ }
 }
