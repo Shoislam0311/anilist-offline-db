@@ -928,6 +928,7 @@ function matchMedia(e, full, a) {
   if (a.status_not_in && a.status_not_in.includes(e.status)) return false;
   if (a.season && e.season !== a.season) return false;
   if (a.seasonYear !== undefined && e.year !== a.seasonYear) return false;
+  if (a.source && e.source !== a.source) return false;
   if (a.source_in && !a.source_in.includes(e.source)) return false;
   if (a.countryOfOrigin && e.country !== a.countryOfOrigin) return false;
   if (a.countryOfOrigin_in && !a.countryOfOrigin_in.includes(e.country)) return false;
@@ -2240,7 +2241,7 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
     const index = await getSearchIndex();
     const ranked = index
       .map((e) => ({ e, s: searchScore(e, search) }))
-      .filter((x) => x.s >= 0)
+      .filter((x) => x.s >= 0 && matchMedia(x.e, null, pageArgs))
       .sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
     const page = Math.max(1, (pageArgs && pageArgs.page) || 1);
     const perPage = Math.min(Math.max(1, (pageArgs && pageArgs.perPage) || 25), 50);

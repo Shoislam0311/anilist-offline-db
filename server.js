@@ -15,6 +15,8 @@ const server = http.createServer((req, res) => {
     } catch { /* socket already gone */ }
   });
 });
-warmup().finally(() => server.listen(PORT, () => {
+server.listen(PORT, () => {
   console.log(`anilist mirror listening on :${PORT} (shard cache: ${process.env.SHARD_CACHE_SIZE || 12})`);
-}));
+  // Warm the airing/search caches in the background (never block listen).
+  warmup().catch(() => {});
+});
