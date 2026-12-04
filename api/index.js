@@ -189,6 +189,13 @@ function schedUsable(data) {
 }
 async function getScheduleIndex() {
   if (schedEntry && fresh(schedEntry) && schedUsable(schedEntry.data)) return schedEntry.data;
+  // Prefer the bundled snapshot (same file, no network): the remote 4402/CDN
+  // fetch can hang while the mirror-sync timer swaps releases.
+  const bundled = readJsonUrl(new URL('../docs/api/schedule_index.json', import.meta.url));
+  if (bundled && schedUsable(bundled)) {
+    schedEntry = { data: bundled, time: Date.now() };
+    return bundled;
+  }
   if (Date.now() - schedFailAt < FAIL_BACKOFF_MS) {
     if (schedEntry && schedUsable(schedEntry.data)) return schedEntry.data;
     throw new Error('schedule index unavailable');
