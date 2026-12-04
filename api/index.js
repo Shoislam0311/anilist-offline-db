@@ -3107,8 +3107,5 @@ export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex,
 // Preload the search/schedule indexes at process start so the first
 // airing/search query is warm (cold parse measured ~4 s).
 export async function warmup() {
-  // Only preload the tiny bundled schedule index (fast). The large search
-  // index is loaded lazily on first search — parsing it here blocked the
-  // event loop ~10s after every restart and caused 502s.
-  await Promise.allSettled([getScheduleIndex()]);
+  await Promise.allSettled([getSearchIndex(), getScheduleIndex()]);
 }
