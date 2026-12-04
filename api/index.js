@@ -2232,6 +2232,25 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
   const mediaFieldNode = fieldNode.selectionSet?.selections?.find(
     (s) => s.kind === Kind.FIELD && s.name.value === 'media');
   const mediaArgs = mediaFieldNode ? collectArgs(mediaFieldNode, variables) : {};
+  // Text search uses the same in-memory search index as top-level
+// Media(search:). The FTS table is contentless and its MATCH crashes the
+  // native libsql build, so paginated search never touches FTS.
+  const search = (pageArgs && pageArgs.search) ?? mediaArgs.search;
+  if (search) {
+    const index = await getSearchIndex();
+    const ranked = index
+      .map((e) => ({ e, s: searchScore(e, search) }))
+      .filter((x) => x.s >= 0)
+      .sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
+    const page = Math.max(1, (pageArgs && pageArgs.page) || 1);
+    const perPage = Math.min(Math.max(1, (pageArgs && pageArgs.perPage) || 25), 50);
+    const total = Math.min(ranked.length, 5000);
+    const slice = ranked.slice((page - 1) * perPage, page * perPage).map((x) => x.e);
+    const rows = await getAnimeBatch(slice.map((e) => e.id));
+    const byId = new Map(rows.map((a) => [a.id, a.__typename ? a : { ...a, __typename: 'Media' }]));
+    const paged = slice.map((e) => byId.get(e.id)).filter(Boolean);
+    return pageOut(fieldNode, fragments, paged, total, page, perPage, variables);
+  }
   const fargs = { ...mediaArgs, ...pageArgs };
   // AniList allows args on Page or on media — merge both
   const page = fargs.page || 1;
