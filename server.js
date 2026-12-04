@@ -4,7 +4,7 @@
  * the standard (req, res) shape. `PORT` env is honored (Render injects it).
  */
 import http from 'node:http';
-import handler from './api/index.js';
+import handler, { warmup } from './api/index.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const server = http.createServer((req, res) => {
@@ -15,6 +15,6 @@ const server = http.createServer((req, res) => {
     } catch { /* socket already gone */ }
   });
 });
-server.listen(PORT, () => {
+warmup().finally(() => server.listen(PORT, () => {
   console.log(`anilist mirror listening on :${PORT} (shard cache: ${process.env.SHARD_CACHE_SIZE || 12})`);
-});
+}));

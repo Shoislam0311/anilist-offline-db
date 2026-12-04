@@ -3090,3 +3090,9 @@ export default async function handler(req, res) {
 
 /* Test-only surface (scripts/test_api.mjs) — not part of the public API. */
 export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex, sortIndexRows, searchScore, effectiveStatus, nextAiringLive };
+
+// Preload the search/schedule indexes at process start so the first
+// airing/search query is warm (cold parse measured ~4 s).
+export async function warmup() {
+  await Promise.allSettled([getSearchIndex(), getScheduleIndex()]);
+}
