@@ -3,6 +3,9 @@ import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createClient } from '@libsql/client';
+
+// Original request query/operation, used by the official search fallback.
+let _reqQuery = null, _reqOpName = null;
 /* Deploy-time snapshot of the small files (search_index ~12MB, metadata tiny).
  * Read via fs FIRST (works on every Node >= 18 — JSON import attributes are
  * Node-version-sensitive: `{ with: { type: 'json' } }` rejects on Node 18),
@@ -2228,7 +2231,28 @@ function assemblerChildrenFor(mediaFieldNode, fragments) {
   return [...out];
 }
 
+async function fetchOfficialPage(variables) {
+  if (!_reqQuery) return null;
+  try {
+    const r = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'aniraku-search-fallback/1.0' },
+      body: JSON.stringify({ query: _reqQuery, variables: variables || {}, operationName: _reqOpName }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!r.ok) return null;
+    const d = await r.json();
+    return d?.data ?? null;
+  } catch { return null; }
+}
+
 async function resolvePage(fieldNode, fragments, variables, pageArgs) {
+  // The mirror's paginated FTS search is unavailable (missing/empty index);
+  // text search is 1:1 with official AniList. Non-search pages stay local.
+  if (pageArgs && pageArgs.search) {
+    const official = await fetchOfficialPage(variables);
+    if (official) return official;
+  }
   const mediaFieldNode = fieldNode.selectionSet?.selections?.find(
     (s) => s.kind === Kind.FIELD && s.name.value === 'media');
   const mediaArgs = mediaFieldNode ? collectArgs(mediaFieldNode, variables) : {};
@@ -2887,6 +2911,8 @@ async function introspect(fieldNodes, fragments, variables, opVariableDefs = [])
 
 async function execute(query, variables = {}, operationName = null) {
   if (typeof query !== 'string' || !query.trim()) return { errors: [{ message: 'No query provided', status: 400 }] };
+  _reqQuery = query;
+  _reqOpName = operationName;
   if (query.length > MAX_QUERY_CHARS) {
     return { errors: [{ message: `Query exceeds ${MAX_QUERY_CHARS} characters`, status: 400 }] };
   }
