@@ -1222,7 +1222,7 @@ function dbg(where, e) {
 
 /* ------------------------------- caches ----------------------------------- */
 const COUNT_TTL_MS = 30 * 60 * 1000;  // totals move only on the daily sync
-const PAGE_TTL_MS = 5 * 60 * 1000;    // repeat rail/home queries = zero reads
+const PAGE_TTL_MS = 30 * 60 * 1000;  // airing/page rails move slowly; keep warm longer
 const ENTITY_TTL_MS = 2 * 60 * 1000;  // Character/Staff/Studio/Airing lookups
 const RAW_TTL_MS = 30 * 60 * 1000;    // parsed raw_json LRU (heavy 350KB blobs)
 const MAX_CACHE_ENTRIES = 120;        // per cache; bounded RAM on the lambda
@@ -3095,4 +3095,7 @@ export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex,
 // airing/search query is warm (cold parse measured ~4 s).
 export async function warmup() {
   await Promise.allSettled([getSearchIndex(), getScheduleIndex()]);
+  try {
+    await execute('query { Page(page:1, perPage:25) { airingSchedules { id } } }', {}, null);
+  } catch { /* best effort */ }
 }
