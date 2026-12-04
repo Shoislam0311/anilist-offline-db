@@ -2347,7 +2347,6 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
   // client selects it (Miruro schedule rows render title/cover from it).
   const wantMedia = sels.some((s) => s.kind === Kind.FIELD && s.name.value === 'media');
   const all = new Map();
-  let foundMedia = null;
   const push = (n, mediaId) => {
     if (!n || n.id == null || all.has(n.id)) return;
     all.set(n.id, {
@@ -2379,40 +2378,42 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
       push({ id: r[0], episode: r[1], airingAt: r[2], mediaId: r[3] });
     }
   } else {
-  const index = await getSearchIndex();  // Premieres drift: a title airing this week is often still
-  // NOT_YET_RELEASED in the snapshot (status lags by hours/days), so the
-  // scan covers those too — pruned by startDate against the window end so
-  // far-future announcements never cost shard loads.
-  const lesser = args.airingAt_lesser;
-  let ids = index.filter((e) => {
-    if (e.status === 'RELEASING') return true;
-    if (e.status === 'NOT_YET_RELEASED' && (lesser == null || (e.startDate || 99999999) <= lesser)) return true;
-    return false;
-  }).map((e) => e.id);
-  if (args.mediaId != null) ids = ids.filter((id) => id === args.mediaId);
-  if (args.mediaId_in) ids = ids.filter((id) => inList(id, args.mediaId_in));
-  if (args.mediaId_not != null) ids = ids.filter((id) => id !== args.mediaId_not);
-  if (args.mediaId_not_in) ids = ids.filter((id) => !inList(id, args.mediaId_not_in));
-  const shardStartIds = await getShardStartIds();
-  const byShard = new Map();
-  for (const id of ids) {
-    const si = shardStartIds.length ? shardIdxForId(shardStartIds, id) : -1;
-    if (si < 0) continue;
-    if (!byShard.has(si)) byShard.set(si, []);
-    byShard.get(si).push(id);
+  // Past-airing / not-index-covered queries: read airing_schedule straight
+  // from local SQLite. No shard downloads.
+  const c = tursoClient();
+  if (c) {
+    const where = [];
+    const wargs = [];
+    const add = (clause, ...vals) => { where.push(clause); wargs.push(...vals); };
+    const inPlace = (n) => Array.from({ length: n }, () => '?').join(',');
+    if (args.id != null) add('id = ?', args.id);
+    if (args.id_not != null) add('id != ?', args.id_not);
+    if (args.id_in) add(`id IN (${inPlace(args.id_in.length)})`, ...args.id_in);
+    if (args.id_not_in) add(`id NOT IN (${inPlace(args.id_not_in.length)})`, ...args.id_not_in);
+    if (args.episode != null) add('episode = ?', args.episode);
+    if (args.episode_not != null) add('episode != ?', args.episode_not);
+    if (args.episode_in) add(`episode IN (${inPlace(args.episode_in.length)})`, ...args.episode_in);
+    if (args.episode_not_in) add(`episode NOT IN (${inPlace(args.episode_not_in.length)})`, ...args.episode_not_in);
+    if (args.episode_greater != null) add('episode > ?', args.episode_greater);
+    if (args.episode_lesser != null) add('episode < ?', args.episode_lesser);
+    if (args.airingAt != null) add('airing_at = ?', args.airingAt);
+    if (args.airingAt_not != null) add('airing_at != ?', args.airingAt_not);
+    if (args.airingAt_in) add(`airing_at IN (${inPlace(args.airingAt_in.length)})`, ...args.airingAt_in);
+    if (args.airingAt_not_in) add(`airing_at NOT IN (${inPlace(args.airingAt_not_in.length)})`, ...args.airingAt_not_in);
+    if (args.airingAt_greater != null) add('airing_at > ?', args.airingAt_greater);
+    if (args.airingAt_lesser != null) add('airing_at < ?', args.airingAt_lesser);
+    const medCol = 'COALESCE(media_id, anime_id)';
+    if (args.mediaId != null) add(`${medCol} = ?`, args.mediaId);
+    if (args.mediaId_in) add(`${medCol} IN (${inPlace(args.mediaId_in.length)})`, ...args.mediaId_in);
+    if (args.mediaId_not != null) add(`${medCol} != ?`, args.mediaId_not);
+    if (args.mediaId_not_in) add(`${medCol} NOT IN (${inPlace(args.mediaId_not_in.length)})`, ...args.mediaId_not_in);
+    if (args.notYetAired) add('airing_at > ?', now);
+    const sql = `SELECT id, episode, airing_at, ${medCol} AS media_id FROM airing_schedule${where.length ? ' WHERE ' + where.join(' AND ') : ''}`;
+    try {
+      const rs = await c.execute({ sql, args: wargs });
+      for (const r of rs.rows) push({ id: r.id, episode: r.episode, airingAt: r.airing_at, mediaId: r.media_id });
+    } catch (e) { dbg('airingSqlite', e); }
   }
-  const found = new Map();
-  await Promise.all([...byShard.entries()].map(async ([si, arr]) => {
-    const shard = await getShard(si).catch(() => []);
-    for (const a of shard) if (arr.includes(a.id)) found.set(a.id, a);
-  }));
-  for (const a of found.values()) {
-    for (const e of a.airingSchedule?.edges || []) push(e?.node, a.id);
-    for (const e of a.pastAiring?.edges || []) push(e?.node, a.id);
-    for (const e of a.upcomingAiring?.edges || []) push(e?.node, a.id);
-    push(a.nextAiringEpisode, a.id);
-  }
-  foundMedia = found;
   }
   let list = [...all.values()];
   const numFilter = (get, base, not, arrIn, arrNot, greater, lesser) => {
@@ -2451,20 +2452,15 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
   if (wantMedia) {
     const needIds = [...new Set(sliced.map((n) => n.mediaId).filter((id) => id != null))];
     const mediaSelNode = sels.find((s) => s.kind === Kind.FIELD && s.name.value === 'media') || null;
-    if (indexCovers) {
-      // Hydrate the visible media from local SQLite (no shard downloads).
-      let got = [];
-      try {
-        got = [...(await fetchNestedMedia(needIds, mediaSelNode, fragments)).values()];
-      } catch (e) {
-        if (tursoRequired()) throw tursoUnavailable(`Turso airing media hydrate failed: ${e.message || e}`);
-        got = await getAnimeBatch(needIds).catch(() => []);
-      }
-      mediaById = new Map(got.map((a) => [a.id, a.__typename ? a : { ...a, __typename: 'Media' }]));
-    } else {
-      mediaById = new Map();
-      for (const a of (foundMedia || new Map()).values()) mediaById.set(a.id, a.__typename ? a : { ...a, __typename: 'Media' });
+    // Hydrate the visible media from local SQLite (no shard downloads).
+    let got = [];
+    try {
+      got = [...(await fetchNestedMedia(needIds, mediaSelNode, fragments)).values()];
+    } catch (e) {
+      if (tursoRequired()) throw tursoUnavailable(`Turso airing media hydrate failed: ${e.message || e}`);
+      got = await getAnimeBatch(needIds).catch(() => []);
     }
+    mediaById = new Map(got.map((a) => [a.id, a.__typename ? a : { ...a, __typename: 'Media' }]));
   }
   return sliced.map((n) => {
     if (wantMedia && mediaById?.has(n.mediaId)) n.media = mediaById.get(n.mediaId);
