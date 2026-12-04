@@ -2240,18 +2240,34 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
   const mediaFieldNode = fieldNode.selectionSet?.selections?.find(
     (s) => s.kind === Kind.FIELD && s.name.value === 'media');
   const mediaArgs = mediaFieldNode ? collectArgs(mediaFieldNode, variables) : {};
+  // AniList allows args on Page or on media — merge both (same as the
+  // non-search path). The search path must honor the full filter pipeline.
+  const fargs = { ...mediaArgs, ...pageArgs };
   // Text search uses the same in-memory search index as top-level
 // Media(search:). The FTS table is contentless and its MATCH crashes the
   // native libsql build, so paginated search never touches FTS.
-  const search = (pageArgs && pageArgs.search) ?? mediaArgs.search;
+  const search = fargs.search;
   if (search) {
     const index = await getSearchIndex();
-    const ranked = index
+    let ranked = index
       .map((e) => ({ e, s: searchScore(e, search) }))
-      .filter((x) => x.s >= 0 && matchMedia(x.e, null, pageArgs))
-      .sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
-    const page = Math.max(1, (pageArgs && pageArgs.page) || 1);
-    const perPage = Math.min(Math.max(1, (pageArgs && pageArgs.perPage) || 25), 50);
+      .filter((x) => x.s >= 0 && matchMedia(x.e, null, fargs));
+    // Filters that need the full object (tag category, minimumTagRank,
+    // isLicensed) can only be evaluated after hydrating the candidate set.
+    const hardFilters = !!(fargs.tagCategory || fargs.tagCategory_in || fargs.tagCategory_not_in
+      || fargs.minimumTagRank !== undefined || fargs.isLicensed !== undefined);
+    if (hardFilters && ranked.length) {
+      let fullById = new Map();
+      try {
+        fullById = await fetchNestedMedia(ranked.map((x) => x.e.id), null, fragments);
+      } catch (e) {
+        if (tursoRequired()) throw tursoUnavailable(`Turso search hydrate failed: ${e.message || e}`);
+      }
+      ranked = ranked.filter((x) => { const full = fullById.get(x.e.id); return full ? matchMedia(x.e, full, fargs) : false; });
+    }
+    ranked.sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
+    const page = Math.max(1, fargs.page || 1);
+    const perPage = Math.min(Math.max(1, fargs.perPage || 25), 50);
     const total = Math.min(ranked.length, 5000);
     const slice = ranked.slice((page - 1) * perPage, page * perPage).map((x) => x.e);
     // Hydrate from the local SQLite (raw_json LRU) — no shard downloads.
@@ -2266,7 +2282,6 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
     const paged = slice.map((e) => byId.get(e.id)).filter(Boolean);
     return pageOut(fieldNode, fragments, paged, total, page, perPage, variables);
   }
-  const fargs = { ...mediaArgs, ...pageArgs };
   // AniList allows args on Page or on media — merge both
   const page = fargs.page || 1;
   const perPage = Math.min(fargs.perPage || 25, 50);
