@@ -3096,7 +3096,4 @@ export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex,
 // airing/search query is warm (cold parse measured ~4 s).
 export async function warmup() {
   await Promise.allSettled([getSearchIndex(), getScheduleIndex()]);
-  try {
-    await execute('query { Page(page:1, perPage:25) { airingSchedules { id } } }', {}, null);
-  } catch { /* best effort */ }
 }
