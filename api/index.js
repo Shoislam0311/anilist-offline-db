@@ -1353,6 +1353,7 @@ function tursoWhere(fargs) {
   if (a.season) { where.push('a.season = ?'); args.push(a.season); }
   if (a.seasonYear !== undefined) { where.push('a.season_year = ?'); args.push(a.seasonYear); }
   if (a.source_in) { where.push(`a.source IN (${a.source_in.map(() => '?').join(',')})`); args.push(...a.source_in); }
+  if (a.source) { where.push('a.source = ?'); args.push(a.source); }
   if (a.countryOfOrigin) { where.push('a.country_of_origin = ?'); args.push(a.countryOfOrigin); }
   if (a.countryOfOrigin_in) { where.push(`a.country_of_origin IN (${a.countryOfOrigin_in.map(() => '?').join(',')})`); args.push(...a.countryOfOrigin_in); }
   if (a.countryOfOrigin_not_in) { where.push(`(a.country_of_origin IS NULL OR a.country_of_origin NOT IN (${a.countryOfOrigin_not_in.map(() => '?').join(',')}))`); args.push(...a.countryOfOrigin_not_in); }
