@@ -919,9 +919,9 @@ function matchMedia(e, full, a) {
   if (a.idMal_not !== undefined && e.idMal === a.idMal_not) return false;
   if (a.idMal_not_in && a.idMal_not_in.includes(e.idMal)) return false;
   if (a.search && searchScore(e, a.search) < 0) return false;
-  if (a.genre && !(e.genres || []).includes(a.genre)) return false;
-  if (a.genre_in && !a.genre_in.some((x) => (e.genres || []).includes(x))) return false;
-  if (a.genre_not_in && a.genre_not_in.some((x) => (e.genres || []).includes(x))) return false;
+  if (a.genre && !(e.genres || []).some((g) => g.toLowerCase() === String(a.genre).toLowerCase())) return false;
+  if (a.genre_in && !a.genre_in.some((x) => (e.genres || []).some((g) => g.toLowerCase() === String(x).toLowerCase()))) return false;
+  if (a.genre_not_in && a.genre_not_in.some((x) => (e.genres || []).some((g) => g.toLowerCase() === String(x).toLowerCase()))) return false;
   if (a.tag && !(e.tags || []).includes(a.tag)) return false;
   if (a.tag_in && !a.tag_in.some((x) => (e.tags || []).includes(x))) return false;
   if (a.tag_not_in && a.tag_not_in.some((x) => (e.tags || []).includes(x))) return false;
@@ -1340,9 +1340,9 @@ function tursoWhere(fargs) {
   if (a.idMal_not !== undefined) { where.push('(a.id_mal IS NULL OR a.id_mal != ?)'); args.push(a.idMal_not); }
   if (a.idMal_not_in) { where.push(`(a.id_mal IS NULL OR a.id_mal NOT IN (${a.idMal_not_in.map(() => '?').join(',')}))`); args.push(...a.idMal_not_in); }
   if (a.search) searchWhere(a.search, where, args);
-  if (a.genre) { where.push(`EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name = ?)`); args.push(a.genre); }
-  if (a.genre_in) { where.push(`EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name IN (${a.genre_in.map(() => '?').join(',')}))`); args.push(...a.genre_in); }
-  if (a.genre_not_in) { where.push(`NOT EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name IN (${a.genre_not_in.map(() => '?').join(',')}))`); args.push(...a.genre_not_in); }
+  if (a.genre) { where.push(`EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE = ?)`); args.push(a.genre); }
+  if (a.genre_in) { where.push(`EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE IN (${a.genre_in.map(() => '?').join(',')}))`); args.push(...a.genre_in); }
+  if (a.genre_not_in) { where.push(`NOT EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE IN (${a.genre_not_in.map(() => '?').join(',')}))`); args.push(...a.genre_not_in); }
   if (a.tag) { where.push(`EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name = ?)`); args.push(a.tag); }
   if (a.tag_in) { where.push(`EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name IN (${a.tag_in.map(() => '?').join(',')}))`); args.push(...a.tag_in); }
   if (a.tag_not_in) { where.push(`NOT EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name IN (${a.tag_not_in.map(() => '?').join(',')}))`); args.push(...a.tag_not_in); }
