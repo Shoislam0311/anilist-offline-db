@@ -1,4 +1,4 @@
-import { parse, Kind, execute as gqlExecute, buildSchema } from 'graphql';
+import { parse, Kind, execute as gqlExecute, buildSchema, validate } from 'graphql';
 import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -939,7 +939,7 @@ function matchMedia(e, full, a) {
   if (a.source_in && !a.source_in.includes(e.source)) return false;
   if (a.countryOfOrigin && e.country !== a.countryOfOrigin) return false;
   if (a.countryOfOrigin_in && !a.countryOfOrigin_in.includes(e.country)) return false;
-  if (a.countryOfOrigin_not_in && !a.countryOfOrigin_not_in.includes(e.country)) return false;
+  if (a.countryOfOrigin_not_in && a.countryOfOrigin_not_in.includes(e.country)) return false;
   if (a.isAdult !== undefined && e.adult !== a.isAdult) return false;
   if (a.episodes_greater !== undefined && !((e.episodes ?? -1) > a.episodes_greater)) return false;
   if (a.episodes_lesser !== undefined && !((e.episodes ?? 1e9) < a.episodes_lesser)) return false;
@@ -1657,6 +1657,30 @@ async function fetchNestedMedia(ids, mediaSelNode, fragments) {
   return out;
 }
 
+// Hydrate FULL Media objects (raw_json + LRU) for a set of ids. Unlike
+// fetchNestedMedia(ids, null, …) — which projects only `id` — this keeps
+// tags/genres/etc. so post-search hard filters (tagCategory, minimumTagRank,
+// isLicensed) can be evaluated.
+async function fetchRawMediaByIds(ids) {
+  const uniq = [...new Set(ids)].filter((x) => x != null);
+  const out = new Map();
+  if (!uniq.length) return out;
+  for (const chunk of chunkIds(uniq)) {
+    const rs = await batchExecute([{ sql: `SELECT id, raw_json FROM anime WHERE id IN (${inPlaceholders(chunk.length)})`, args: chunk }]);
+    for (const r of rs[0].rows) {
+      const cached = rawCache.get(r.id);
+      if (cached && Date.now() - cached.time < RAW_TTL_MS) { out.set(r.id, cached.data); continue; }
+      try {
+        const media = asExactMedia(JSON.parse(r.raw_json));
+        rawCache.set(r.id, { data: media, time: Date.now() });
+        if (rawCache.size > MAX_CACHE_ENTRIES) rawCache.delete(rawCache.keys().next().value);
+        out.set(r.id, media);
+      } catch { /* skip bad row */ }
+    }
+  }
+  return out;
+}
+
 /* Assemble requested children onto page rows. Runs child statements in ONE
  * batch; stitches per-anime groups; honors per-field page/perPage/sort args. */
 async function assembleChildren(items, children, mediaFieldNode, fragments, variables) {
@@ -2259,13 +2283,22 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
     if (hardFilters && ranked.length) {
       let fullById = new Map();
       try {
-        fullById = await fetchNestedMedia(ranked.map((x) => x.e.id), null, fragments);
+        fullById = await fetchRawMediaByIds(ranked.map((x) => x.e.id));
       } catch (e) {
         if (tursoRequired()) throw tursoUnavailable(`Turso search hydrate failed: ${e.message || e}`);
       }
       ranked = ranked.filter((x) => { const full = fullById.get(x.e.id); return full ? matchMedia(x.e, full, fargs) : false; });
     }
-    ranked.sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
+    // Honor an explicit sort; only fall back to relevance when no sort is
+    // given or the client asked for SEARCH_MATCH.
+    const sorts = (Array.isArray(fargs.sort) ? fargs.sort : (fargs.sort ? [fargs.sort] : [])).filter(Boolean);
+    if (sorts.length && !sorts.includes('SEARCH_MATCH')) {
+      const es = ranked.map((x) => x.e);
+      sortIndexRows(es, sorts);
+      ranked = es.map((e) => ({ e, s: 0 }));
+    } else {
+      ranked.sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
+    }
     const page = Math.max(1, fargs.page || 1);
     const perPage = Math.min(Math.max(1, fargs.perPage || 25), 50);
     const total = Math.min(ranked.length, 5000);
@@ -2912,13 +2945,18 @@ function selectionDepth(node, fragments, seen = new Set(), depth = 1) {
   }
   return max;
 }
-async function introspect(fieldNodes, fragments, variables, opVariableDefs = []) {
+function ensureSchema() {
   if (_gqlSchema === undefined) {
     _gqlSchema = null;
     try {
       _gqlSchema = buildSchema(readFileSync(new URL('./schema.graphql', import.meta.url), 'utf8'));
     } catch (e) { dbg('schema', e); }
   }
+  return _gqlSchema;
+}
+
+async function introspect(fieldNodes, fragments, variables, opVariableDefs = []) {
+  if (_gqlSchema === undefined) ensureSchema();
   if (!_gqlSchema) return { data: {}, errors: [{ message: 'Introspection schema unavailable', path: [] }] };
   const usedVars = collectVariableUsages(fieldNodes);
   const document = {
@@ -2963,6 +3001,32 @@ async function execute(query, variables = {}, operationName = null) {
   const depth = selectionDepth(op, fragments);
   if (depth > MAX_QUERY_DEPTH) {
     return { errors: [{ message: `Query depth ${depth} exceeds max ${MAX_QUERY_DEPTH}`, status: 400 }] };
+  }
+
+  // Reject invalid queries the way official AniList does: unknown fields,
+  // unknown arguments, invalid enum values, wrong scalar types. Fail open
+  // (skip) only when the SDL schema is unavailable.
+  const schema = ensureSchema();
+  if (schema) {
+    try {
+      const verrs = validate(schema, doc);
+      if (verrs.length) {
+        return { errors: verrs.slice(0, 10).map((e) => ({ message: e.message, status: 400, locations: e.locations })) };
+      }
+    } catch (e) { dbg('validate', e); }
+    // Reject non-positive page/perPage literals (official returns 400).
+    for (const def of doc.definitions) {
+      if (def.kind !== Kind.OPERATION_DEFINITION || !def.selectionSet) continue;
+      for (const sel of def.selectionSet.selections) {
+        if (sel.kind !== Kind.FIELD || !sel.arguments) continue;
+        for (const arg of sel.arguments) {
+          if ((arg.name.value === 'page' || arg.name.value === 'perPage') && arg.value.kind === Kind.INT) {
+            const n = parseInt(arg.value.value, 10);
+            if (n < 1) return { errors: [{ message: `Argument "${arg.name.value}" must be a positive integer`, status: 400 }] };
+          }
+        }
+      }
+    }
   }
 
   const data = {};
@@ -3101,7 +3165,8 @@ export default async function handler(req, res) {
     const out = await execute(query, variables, parsed.searchParams.get('operationName'));
     const body = JSON.stringify(out);
     if (!out.errors) respCacheSet(key, body);
-    return sendRaw(req, res, body, 200, 300);
+    const httpStatus = out.errors && out.errors[0]?.status >= 400 ? out.errors[0].status : 200;
+    return sendRaw(req, res, body, httpStatus, 300);
   }
   if (req.method === 'POST') {
     let body;
@@ -3119,7 +3184,8 @@ export default async function handler(req, res) {
       const outBody = JSON.stringify(out);
       // Cache successful responses only — transient errors must not stick.
       if (!out.errors) respCacheSet(key, outBody);
-      return sendRaw(req, res, outBody, 200);
+      const httpStatus = out.errors && out.errors[0]?.status >= 400 ? out.errors[0].status : 200;
+      return sendRaw(req, res, outBody, httpStatus);
     } catch (e) {
       return nodeJson(req, res, { errors: [{ message: e.message || 'Internal error', status: e.status || 500 }] }, e.status >= 400 && e.status < 600 ? e.status : 500);
     }
