@@ -2254,8 +2254,15 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
     const perPage = Math.min(Math.max(1, (pageArgs && pageArgs.perPage) || 25), 50);
     const total = Math.min(ranked.length, 5000);
     const slice = ranked.slice((page - 1) * perPage, page * perPage).map((x) => x.e);
-    const rows = await getAnimeBatch(slice.map((e) => e.id));
-    const byId = new Map(rows.map((a) => [a.id, a.__typename ? a : { ...a, __typename: 'Media' }]));
+    // Hydrate from the local SQLite (raw_json LRU) — no shard downloads.
+    let byId;
+    try {
+      byId = await fetchNestedMedia(slice.map((e) => e.id), mediaFieldNode, fragments);
+    } catch (e) {
+      if (tursoRequired()) throw tursoUnavailable(`Turso search hydrate failed: ${e.message || e}`);
+      const rows = await getAnimeBatch(slice.map((e) => e.id));
+      byId = new Map(rows.map((a) => [a.id, a.__typename ? a : { ...a, __typename: 'Media' }]));
+    }
     const paged = slice.map((e) => byId.get(e.id)).filter(Boolean);
     return pageOut(fieldNode, fragments, paged, total, page, perPage, variables);
   }
@@ -2443,8 +2450,16 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
   let mediaById = null;
   if (wantMedia) {
     const needIds = [...new Set(sliced.map((n) => n.mediaId).filter((id) => id != null))];
+    const mediaSelNode = sels.find((s) => s.kind === Kind.FIELD && s.name.value === 'media') || null;
     if (indexCovers) {
-      const got = await getAnimeBatch(needIds).catch(() => []);
+      // Hydrate the visible media from local SQLite (no shard downloads).
+      let got = [];
+      try {
+        got = [...(await fetchNestedMedia(needIds, mediaSelNode, fragments)).values()];
+      } catch (e) {
+        if (tursoRequired()) throw tursoUnavailable(`Turso airing media hydrate failed: ${e.message || e}`);
+        got = await getAnimeBatch(needIds).catch(() => []);
+      }
       mediaById = new Map(got.map((a) => [a.id, a.__typename ? a : { ...a, __typename: 'Media' }]));
     } else {
       mediaById = new Map();
