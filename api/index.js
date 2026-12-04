@@ -1497,7 +1497,10 @@ function planProjection(mediaNode, fragments) {
     cols.add('a.next_airing_at AS next_airing_at');
   }
   // queries that select ONLY nested connections still need a base row
-  if (!cols.size) cols.add('a.id AS id');
+  // id is ALWAYS required: it identifies the row for child assembly
+  // (characters/tags/externalLinks) and for the Media.id field, even when the
+  // client did not select `id` explicitly.
+  cols.add('a.id AS id');
   return { cols: [...cols], children: [...children] };
 }
 function rowToMedia(row) {
