@@ -2356,11 +2356,16 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
   const rows = schedIdx?.rows;
   const cutoff = schedIdx?.cutoff;
   const g = args.airingAt_greater, eq = args.airingAt, arr = args.airingAt_in;
+  const lesserArg = args.airingAt_lesser;
+  // The index covers [cutoff, +inf). Any query that only wants rows in that
+  // window (including the plain/unfiltered "upcoming" query) is served with
+  // zero shard I/O. Only queries explicitly asking for pre-cutoff (past)
+  // rows fall through to the shard scan.
   const indexCovers = Array.isArray(rows) && cutoff != null
     && args.airingAt_not == null && !args.airingAt_not_in
     && (eq == null || eq >= cutoff) && (g == null || g >= cutoff)
     && (!arr || !arr.some((v) => v < cutoff))
-    && (g != null || eq != null || arr || args.notYetAired);
+    && (lesserArg == null || lesserArg >= cutoff);
   if (indexCovers) {
     for (const r of rows) {
       if (all.has(r[0])) continue;
