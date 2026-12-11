@@ -902,10 +902,86 @@ function prepareSearchEntry(e) {
   return p;
 }
 function prepareSearchIndex(index) {
-  if (Array.isArray(index)) for (const e of index) prepareSearchEntry(e);
+  if (Array.isArray(index)) {
+    for (const e of index) prepareSearchEntry(e);
+    buildSearchPostings(index);
+  }
   return index;
 }
 
+// Character-bigram -> entry postings over the whole index, built once per
+// index snapshot (lazily on first candidate search, eagerly in warmup).
+// Search candidate generation intersects bigram posting sets, so scoring
+// touches only plausible matches instead of all ~23k entries. Semantics
+// are preserved exactly: a token matches an entry iff hay.includes(token);
+// for word-internal tokens any occurrence lies inside one pre-split word,
+// so the entry must appear in the posting list of EVERY bigram of the
+// token (candidates are a superset; callers re-score with searchScore).
+// Anything else (empty token list, single-char tokens, tokens containing
+// characters outside the word-split class such as the multiplication sign
+// in titles like "NARUTOxUT") falls back to a full scan.
+const searchPostingsCache = new WeakMap();
+function buildSearchPostings(index) {
+  const postings = new Map(); // bigram -> entry indexes
+  for (let i = 0; i < index.length; i++) {
+    const prep = prepareSearchEntry(index[i]);
+    const grams = new Set();
+    for (const w of prep.words) {
+      for (let j = 0; j + 1 < w.length; j++) grams.add(w.slice(j, j + 2));
+    }
+    for (const g of grams) {
+      let arr = postings.get(g);
+      if (!arr) { arr = []; postings.set(g, arr); }
+      arr.push(i);
+    }
+  }
+  const built = { postings };
+  searchPostingsCache.set(index, built);
+  return built;
+}
+function searchPostings(index) {
+  return searchPostingsCache.get(index) || buildSearchPostings(index);
+}
+const WORD_INTERNAL_RE = /^[a-z0-9\u00c0-\u024f\u1e00-\u1eff\u3040-\u30ff\u4e00-\u9fff]+$/u;
+function searchCandidateEntries(index, tokens) {
+  if (!tokens || !tokens.length) return null;
+  for (const t of tokens) {
+    if (t.length < 2 || !WORD_INTERNAL_RE.test(t)) return null;
+  }
+  const { postings } = searchPostings(index);
+  let result = null;
+  for (const t of tokens) {
+    // Entries containing every bigram of t (superset of t matches): start
+    // from the rarest bigram's posting list, filter by the rest.
+    let tokenSet = null;
+    for (let j = 0; j + 1 < t.length; j++) {
+      const arr = postings.get(t.slice(j, j + 2)) || [];
+      if (tokenSet === null || arr.length < tokenSet.length) {
+        if (tokenSet === null) tokenSet = new Set(arr);
+        // cannot shrink below arr here; handled by filter pass below
+        if (arr.length === 0) { tokenSet = new Set(); break; }
+        if (tokenSet.size > arr.length) tokenSet = new Set(arr);
+      }
+    }
+    if (tokenSet.size === 0) return [];
+    for (let j = 0; j + 1 < t.length; j++) {
+      const set = new Set(postings.get(t.slice(j, j + 2)) || []);
+      for (const i of tokenSet) {
+        if (!set.has(i)) tokenSet.delete(i);
+      }
+      if (tokenSet.size === 0) return [];
+    }
+    if (result === null) {
+      result = tokenSet;
+    } else {
+      for (const i of result) {
+        if (!tokenSet.has(i)) result.delete(i);
+      }
+      if (result.size === 0) return [];
+    }
+  }
+  return [...result].map((i) => index[i]);
+}
 // Relevance score for an index row vs query. -1 = no match (AniList-like:
 // every word must hit somewhere across romaji/english/native/synonyms).
 // tokensOverride lets hot loops tokenize the query once instead of per row.
@@ -2308,7 +2384,8 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
   if (search) {
     const index = await getSearchIndex();
     const searchTok = searchTokens(search).filter((t) => t.length > 1);
-    let ranked = index
+    const pool = searchCandidateEntries(index, searchTok) ?? index;
+    let ranked = pool
       .map((e) => ({ e, s: searchScore(e, search, searchTok) }))
       .filter((x) => x.s >= 0 && matchMedia(x.e, null, fargs, searchTok));
     // Filters that need the full object (tag category, minimumTagRank,
@@ -2388,7 +2465,8 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
   if (q && !fargs.sort) {
     // Relevance ordering when the client asked for no explicit sort (AniList
     // ranks exact/word matches ahead of raw popularity for search queries).
-    rows.sort((a, b) => (searchScore(b, q) - searchScore(a, q)) || ((b.popularity || 0) - (a.popularity || 0)));
+    const qScores = new Map(rows.map((e) => [e.id, searchScore(e, q)]));
+    rows.sort((a, b) => ((qScores.get(b.id) ?? -1) - (qScores.get(a.id) ?? -1)) || ((b.popularity || 0) - (a.popularity || 0)));
   } else {
     sortIndexRows(rows, fargs.sort);
   }
@@ -2809,8 +2887,10 @@ async function resolveNode(typeName, fieldNode, fragments, variables) {
         }
         if (args.search) {
           const index = await getSearchIndex();
-          const ranked = index
-            .map((e) => ({ e, s: searchScore(e, args.search) }))
+          const sTok = searchTokens(args.search).filter((t) => t.length > 1);
+          const pool = searchCandidateEntries(index, sTok) ?? index;
+          const ranked = pool
+            .map((e) => ({ e, s: searchScore(e, args.search, sTok) }))
             .filter((x) => x.s >= 0)
             .sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
           if (!ranked.length) throw Object.assign(new Error('Media not found'), { status: 404 });
@@ -3229,7 +3309,7 @@ export default async function handler(req, res) {
 }
 
 /* Test-only surface (scripts/test_api.mjs) — not part of the public API. */
-export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex, sortIndexRows, searchScore, effectiveStatus, nextAiringLive };
+export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex, sortIndexRows, searchScore, searchCandidateEntries, searchTokens, effectiveStatus, nextAiringLive };
 
 // Preload the search/schedule indexes at process start so the first
 // airing/search query is warm (cold parse measured ~4 s).
