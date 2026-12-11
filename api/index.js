@@ -1227,6 +1227,17 @@ function tursoClient() {
     const url = ((typeof process !== 'undefined' && process.env?.TURSO_URL) || '').trim();
     const token = ((typeof process !== 'undefined' && process.env?.TURSO_AUTH_TOKEN) || '').trim();
     turso = (url && token) ? createClient({ url, authToken: token }) : null;
+    if (turso) {
+      // Local-file tuning: the DB is 1.5GB of mostly random PK/child-table
+      // lookups. A 128MB page cache + mmap reads keep hot pages out of
+      // repeated read() syscalls (default cache is only 2MB). Fire-and-
+      // forget: pragmas are per-connection and must never fail startup.
+      void (async () => {
+        try { await turso.execute('PRAGMA cache_size=-131072'); } catch { /* read-only fs */ }
+        try { await turso.execute('PRAGMA mmap_size=268435456'); } catch { /* unsure */ }
+        try { await turso.execute('PRAGMA temp_store=MEMORY'); } catch { /* unsure */ }
+      })();
+    }
   } catch { turso = null; }
   return turso;
 }
