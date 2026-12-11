@@ -1586,6 +1586,13 @@ function planProjection(mediaNode, fragments) {
           if (walk(sub, path) === null) return null;
         } else if (s.name.value === 'nextAiringEpisode') {
           children.add('nextAiringEpisode'); needNextAiringCols = true;
+          // Also assemble airingSchedule edges: pick-time advancement
+          // (nextAiringLive) needs future rows to advance a stale
+          // snapshot nextAiringEpisode past aired episodes. Without
+          // edges a projected query nulls nextAiringEpisode as soon as
+          // its snapshot airtime passes, blinding consumers (the
+          // notification scheduler) until the next daily sync.
+          children.add('airingSchedule');
         } else if (ASSEMBLER_FIELDS.has(s.name.value)) {
           children.add(s.name.value);
         } else return null;
