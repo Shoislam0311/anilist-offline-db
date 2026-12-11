@@ -3181,7 +3181,7 @@ async function execute(query, variables = {}, operationName = null) {
 const MAX_BODY_BYTES = 1024 * 1024;   // 1MB holds any real GraphQL document
 const HARD_BODY_CAP = 64 * 1024 * 1024; // beyond this the socket is cut (abuse)
 const RESP_CACHE_MAX = 200;
-const RESP_CACHE_TTL_MS = 60 * 1000;
+const RESP_CACHE_TTL_MS = 300 * 1000;  // repeat identical queries (search rails, backend meta batches) serve from cache for 5m; snapshot data only moves on the daily sync
 const respCache = new Map(); // request key -> { body, time } (LRU)
 
 /* Bounded body reader. Oversized requests are drained quietly and answered
