@@ -165,15 +165,16 @@ async function getMetadata() {
 async function getSearchIndex() {
   if (fresh(indexEntry)) return indexEntry.data;
   const bundled = await bundledFirst('index');
-  if (!CUSTOM_BASE && bundled) { indexEntry = { data: bundled, time: Date.now() }; return bundled; }
+  if (!CUSTOM_BASE && bundled) { prepareSearchIndex(bundled); indexEntry = { data: bundled, time: Date.now() }; return bundled; }
   if (Date.now() - indexFailAt < FAIL_BACKOFF_MS && bundled) return bundled;
   try {
     const data = await fetchJSON(`${DATA_BASE}/search_index.json`);
+    prepareSearchIndex(data);
     indexEntry = { data, time: Date.now() };
     return data;
   } catch (e) {
     indexFailAt = Date.now();
-    if (bundled) { indexEntry = { data: bundled, time: Date.now() }; return bundled; }
+    if (bundled) { prepareSearchIndex(bundled); indexEntry = { data: bundled, time: Date.now() }; return bundled; }
     throw e;
   }
 }
@@ -885,28 +886,47 @@ function normStr(s) { return String(s || '').toLowerCase().trim(); }
 function searchTokens(q) {
   return normStr(q).split(/[\s_.,;:!?()[\]{}'"\/\\|-]+/).map((t) => t.trim()).filter((t) => t.length > 0);
 }
+// Per-entry search prep, computed once per index object (WeakMap): the
+// normalized title variants, joined haystack and pre-split words. Scoring
+// every entry against a query previously re-normalized and re-split all
+// titles on every call (~22k entries x per query); prep moves that to
+// index load / first use. WeakMap keeps index entries unpolluted.
+const searchPrepCache = new WeakMap();
+function prepareSearchEntry(e) {
+  let p = searchPrepCache.get(e);
+  if (p) return p;
+  const variants = [e.romaji, e.english, e.native, ...(e.synonyms || [])].filter(Boolean).map(normStr);
+  const words = variants.flatMap((v) => v.split(/[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\u3040-\u30ff\u4e00-\u9fff]+/u));
+  p = { variants, hay: variants.join('\n'), words };
+  searchPrepCache.set(e, p);
+  return p;
+}
+function prepareSearchIndex(index) {
+  if (Array.isArray(index)) for (const e of index) prepareSearchEntry(e);
+  return index;
+}
+
 // Relevance score for an index row vs query. -1 = no match (AniList-like:
 // every word must hit somewhere across romaji/english/native/synonyms).
-function searchScore(e, q) {
+// tokensOverride lets hot loops tokenize the query once instead of per row.
+function searchScore(e, q, tokensOverride) {
   const query = normStr(q);
   if (!query) return -1;
-  const variants = [e.romaji, e.english, e.native, ...(e.synonyms || [])].filter(Boolean).map(normStr);
+  const { variants, hay, words } = prepareSearchEntry(e);
   if (!variants.length) return -1;
   if (variants.some((v) => v === query)) return 100;
-  const tokens = searchTokens(query).filter((t) => t.length > 1);
-  const hay = variants.join('\n');
+  const tokens = tokensOverride || searchTokens(query).filter((t) => t.length > 1);
   if (!tokens.length) return hay.includes(query) ? 20 : -1;
   if (!tokens.every((t) => hay.includes(t))) return -1;
   let score = 10;
-  const wordHit = variants.some((v) => v.split(/[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\u3040-\u30ff\u4e00-\u9fff]+/u)
-    .some((w) => tokens.some((t) => w.startsWith(t))));
+  const wordHit = words.some((w) => tokens.some((t) => w.startsWith(t)));
   if (wordHit) score += 30;
   if (variants.some((v) => v.startsWith(query))) score += 20;
   if (variants.some((v) => v.includes(query))) score += 10;
   return score;
 }
 
-function matchMedia(e, full, a) {
+function matchMedia(e, full, a, searchTok) {
   // e = search-index row, full = exact Media (may be null when index-only filtering)
   const g = (k) => (full ? full[k] : undefined);
   if (a.type && a.type !== 'ANIME') return false;
@@ -918,7 +938,7 @@ function matchMedia(e, full, a) {
   if (a.idMal_in && !a.idMal_in.includes(e.idMal)) return false;
   if (a.idMal_not !== undefined && e.idMal === a.idMal_not) return false;
   if (a.idMal_not_in && a.idMal_not_in.includes(e.idMal)) return false;
-  if (a.search && searchScore(e, a.search) < 0) return false;
+  if (a.search && searchScore(e, a.search, searchTok) < 0) return false;
   if (a.genre && !(e.genres || []).some((g) => g.toLowerCase() === String(a.genre).toLowerCase())) return false;
   if (a.genre_in && !a.genre_in.some((x) => (e.genres || []).some((g) => g.toLowerCase() === String(x).toLowerCase()))) return false;
   if (a.genre_not_in && a.genre_not_in.some((x) => (e.genres || []).some((g) => g.toLowerCase() === String(x).toLowerCase()))) return false;
@@ -2276,9 +2296,10 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
   const search = fargs.search;
   if (search) {
     const index = await getSearchIndex();
+    const searchTok = searchTokens(search).filter((t) => t.length > 1);
     let ranked = index
-      .map((e) => ({ e, s: searchScore(e, search) }))
-      .filter((x) => x.s >= 0 && matchMedia(x.e, null, fargs));
+      .map((e) => ({ e, s: searchScore(e, search, searchTok) }))
+      .filter((x) => x.s >= 0 && matchMedia(x.e, null, fargs, searchTok));
     // Filters that need the full object (tag category, minimumTagRank,
     // isLicensed) can only be evaluated after hydrating the candidate set.
     const hardFilters = !!(fargs.tagCategory || fargs.tagCategory_in || fargs.tagCategory_not_in
