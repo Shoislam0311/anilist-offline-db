@@ -497,9 +497,8 @@ function pick(obj, sels, fragments, variables) {
       continue;
     }
     // nextAiringEpisode is live: stale snapshot rows advance past aired
-    // episodes (or null when nothing future is known) — never a past ep.
-    if (obj.__typename === 'Media' && s.name.value === 'nextAiringEpisode'
-        && obj.nextAiringEpisode && typeof obj.nextAiringEpisode === 'object') {
+    // episodes (or derive from the full schedule timeline) — never a past ep.
+    if (obj.__typename === 'Media' && s.name.value === 'nextAiringEpisode') {
       const nowSec = Math.floor(Date.now() / 1000);
       const live = nextAiringLive(obj, nowSec);
       if (!live) { out[key] = null; continue; }
@@ -668,15 +667,24 @@ function liveAiring(n, now) {
 // timeline, or null when nothing future is known (official agrees).
 function nextAiringLive(media, nowSec) {
   const na = media?.nextAiringEpisode;
-  if (!na || typeof na !== 'object') return null;
-  if (na.airingAt != null && na.airingAt > nowSec) return liveAiring(na, nowSec);
+  if (na && typeof na === 'object' && na.airingAt != null && na.airingAt > nowSec) {
+    return liveAiring({ ...na, mediaId: na.mediaId ?? media.id }, nowSec);
+  }
+  // Collect the full timeline: the paginated airingSchedule connection only
+  // carries one page (the oldest rows for long-running shows), so without
+  // __airingAll nextAiringEpisode goes null as soon as the snapshot airtime
+  // passes even when future rows exist (Doraemon/Conan/Shin-chan).
   const rows = [];
+  for (const n of (media?.__airingAll || [])) {
+    if (n && n.airingAt != null) rows.push(n);
+  }
   for (const key of ['airingSchedule', 'pastAiring', 'upcomingAiring']) {
     for (const e of ((media?.[key]?.edges) || [])) {
       const n = e?.node;
       if (n && n.id != null && n.airingAt != null) rows.push(n);
     }
   }
+  if (na && typeof na === 'object' && na.airingAt != null && na.id != null) rows.push(na);
   rows.sort((a, b) => a.airingAt - b.airingAt);
   const nxt = rows.find((n) => n.airingAt > nowSec);
   if (!nxt) return null;
@@ -696,6 +704,7 @@ function normMediaAiring(media, raw, args, edgesSub, nodeSub, pageSel, fragments
     byId.set(n.id, obj);
   };
   for (const e of (raw?.edges || [])) push(e?.node);
+  for (const n of (media.__airingAll || [])) push(n);
   for (const e of (media.pastAiring?.edges || [])) push(e?.node);
   for (const e of (media.upcomingAiring?.edges || [])) push(e?.node);
   push(media.nextAiringEpisode);
@@ -2133,6 +2142,10 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
       for (const m of items) {
         let list = grouped.get(m.id) || [];
         if ((args.sort || '').includes('TIME_UNTIL')) list = [...list].sort((a, b) => a.airingAt - b.airingAt);
+        // Keep the full timeline for nextAiringLive/normMediaAiring: the
+        // paginated connection below only carries one page (oldest rows for
+        // long-running shows), which blinded nextAiringEpisode.
+        Object.defineProperty(m, '__airingAll', { value: list, enumerable: false, configurable: true });
         const { list: sliced, pageInfo } = sliceConn(list, { perPage: 50, ...args });
         m.airingSchedule = {
           __typename: 'AiringScheduleConnection',
