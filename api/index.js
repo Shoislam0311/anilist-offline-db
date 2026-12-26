@@ -431,6 +431,7 @@ function effectiveStatus(media, nowSec = Math.floor(Date.now() / 1000)) {
       ...((media?.airingSchedule?.edges) || []),
       ...((media?.pastAiring?.edges) || []),
       ...((media?.upcomingAiring?.edges) || []),
+      ...((media?.__airingAll) || []).map((node) => ({ node })),
     ];
     for (const e of rows) {
       const at = e?.node?.airingAt;
@@ -451,6 +452,7 @@ function effectiveStatus(media, nowSec = Math.floor(Date.now() / 1000)) {
       ...((media?.airingSchedule?.edges) || []),
       ...((media?.pastAiring?.edges) || []),
       ...((media?.upcomingAiring?.edges) || []),
+      ...((media?.__airingAll) || []).map((node) => ({ node })),
     ];
     // If nextAiringEpisode exists and already aired, count it as an aired row
     if (nextEp && typeof nextEp.episode === 'number' && nextEp.airingAt != null && nextEp.airingAt <= nowSec) {
