@@ -243,6 +243,7 @@ jobs:
           c = sqlite3.connect('data/anilist.db')
           c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
           c.execute('VACUUM')
+          c.execute('ANALYZE')
           c.close()
           print('checkpointed + vacuumed')
           PY

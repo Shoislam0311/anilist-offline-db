@@ -1,5 +1,6 @@
 import { parse, Kind, execute as gqlExecute, buildSchema, validate } from 'graphql';
 import { gunzipSync } from 'node:zlib';
+import { get as httpGet } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createClient } from '@libsql/client';
@@ -102,6 +103,28 @@ let indexEntry = null;
 const shardCache = new Map();
 let builtShardStartIds = null;
 
+// Plain-HTTP sidecar JSON (the local mirror data service): node:http streams
+// the 18MB search index in ~50ms vs undici's fetch warmup+machinery ~250ms.
+function httpJson(url) {
+  return new Promise((resolve, reject) => {
+    const req = httpGet(url, { headers: { 'Accept-Encoding': 'identity' } }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        reject(Object.assign(new Error(`HTTP ${res.statusCode} for ${url}`), { status: res.statusCode }));
+        return;
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('error', reject);
+      res.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (e) { reject(e); }
+      });
+    });
+    req.setTimeout(NET_TIMEOUT_MS, () => req.destroy(new Error(`timeout for ${url}`)));
+    req.on('error', reject);
+  });
+}
 async function fetchJSON(url) {
   // Credential-free multi-CDN: if the primary base fails, retry same path on mirrors.
   const mirrors = [];
@@ -122,7 +145,10 @@ async function fetchJSON(url) {
     if (tried.has(u)) continue;
     tried.add(u);
     try {
-      const r = await fetch(u, { signal: AbortSignal.timeout(NET_TIMEOUT_MS) });
+      if (u.startsWith('http://')) return await httpJson(u);
+      // identity avoids undici's very slow gzip path on the 18MB search index
+      // (1.5s -> ~0.28s on localhost); JSON files are cached uncompressed.
+      const r = await fetch(u, { signal: AbortSignal.timeout(NET_TIMEOUT_MS), headers: { 'Accept-Encoding': 'identity' } });
       if (r.ok) return r.json();
       lastErr = Object.assign(new Error(`HTTP ${r.status} for ${u}`), { status: r.status });
     } catch (e) { lastErr = e; }
@@ -162,23 +188,50 @@ async function getMetadata() {
     throw e;
   }
 }
+/* A configured local data source only changes when mirror-sync swaps a release
+ * (workers restart right after), so re-fetching the 18MB search index every
+ * 10 minutes was pure waste. Keep the short TTL for CDN/serverless deployments. */
+const INDEX_TTL_MS = Number((typeof process !== 'undefined' && process.env?.INDEX_TTL_MS))
+  || (CUSTOM_BASE ? 24 * 3600 * 1000 : CACHE_TTL_MS);
+function freshIndex(entry) { return entry && Date.now() - entry.time < INDEX_TTL_MS; }
+let indexLoading = null;
 async function getSearchIndex() {
-  if (fresh(indexEntry)) return indexEntry.data;
-  const bundled = await bundledFirst('index');
-  if (!CUSTOM_BASE && bundled) { prepareSearchIndex(bundled); indexEntry = { data: bundled, time: Date.now() }; return bundled; }
-  if (Date.now() - indexFailAt < FAIL_BACKOFF_MS && bundled) return bundled;
-  try {
-    const data = await fetchJSON(`${DATA_BASE}/search_index.json`);
-    prepareSearchIndex(data);
-    indexEntry = { data, time: Date.now() };
-    return data;
-  } catch (e) {
-    indexFailAt = Date.now();
-    if (bundled) { prepareSearchIndex(bundled); indexEntry = { data: bundled, time: Date.now() }; return bundled; }
-    throw e;
-  }
+  if (freshIndex(indexEntry)) return indexEntry.data;
+  if (indexLoading) return indexLoading;
+  const useBundled = async () => {
+    // Under a configured source the bundled 18MB snapshot is a failure
+    // fallback only: reading/parsing it upfront cost ~250ms and ~100MB RAM
+    // per worker even though the release index is right there on localhost.
+    const fallback = await bundledFirst('index');
+    if (!fallback) return null;
+    prepareSearchIndex(fallback);
+    indexEntry = { data: fallback, time: Date.now() };
+    return fallback;
+  };
+  indexLoading = (async () => {
+    if (!CUSTOM_BASE) {
+      const bundled = await useBundled();
+      if (bundled) return bundled;
+    }
+    if (Date.now() - indexFailAt < FAIL_BACKOFF_MS) {
+      const fallback = await useBundled();
+      if (fallback) return fallback;
+    }
+    try {
+      const data = await fetchJSON(`${DATA_BASE}/search_index.json`);
+      prepareSearchIndex(data);
+      indexEntry = { data, time: Date.now() };
+      return data;
+    } catch (e) {
+      indexFailAt = Date.now();
+      const fallback = await useBundled();
+      if (fallback) return fallback;
+      throw e;
+    }
+  })().finally(() => { indexLoading = null; });
+  return indexLoading;
 }
-let schedEntry = null, schedFailAt = 0;
+let schedEntry = null, schedFailAt = 0, schedLoading = null;
 // A stale precomputed index is worse than a slow shard scan (it silently
 // drops rescheduled rows), so entries older than this are ignored.
 const SCHED_MAX_AGE_MS = 48 * 3600 * 1000;
@@ -190,27 +243,40 @@ function schedUsable(data) {
 }
 async function getScheduleIndex() {
   if (schedEntry && fresh(schedEntry) && schedUsable(schedEntry.data)) return schedEntry.data;
-  // Prefer the bundled snapshot (same file, no network): the remote 4402/CDN
-  // fetch can hang while the mirror-sync timer swaps releases.
-  const bundled = readJsonUrl(new URL('../docs/api/schedule_index.json', import.meta.url));
-  if (bundled && schedUsable(bundled)) {
-    schedEntry = { data: bundled, time: Date.now() };
-    return bundled;
-  }
-  if (Date.now() - schedFailAt < FAIL_BACKOFF_MS) {
-    if (schedEntry && schedUsable(schedEntry.data)) return schedEntry.data;
-    throw new Error('schedule index unavailable');
-  }
-  try {
-    const data = await fetchJSON(`${DATA_BASE}/schedule_index.json`);
-    schedEntry = { data, time: Date.now() };
-    if (!schedUsable(data)) throw new Error('schedule index stale');
-    return data;
-  } catch (e) {
-    schedFailAt = Date.now();
-    if (schedEntry && schedUsable(schedEntry.data)) return schedEntry.data;
-    throw e;
-  }
+  if (schedLoading) return schedLoading;
+  schedLoading = (async () => {
+    const useBundled = () => {
+      const bundled = readJsonUrl(new URL('../docs/api/schedule_index.json', import.meta.url));
+      if (!bundled || !schedUsable(bundled)) return null;
+      schedEntry = { data: bundled, time: Date.now() };
+      return bundled;
+    };
+    // A configured data source carries the release's fresh index; only the
+    // default deploy-time snapshot prefers the bundled copy (no network).
+    if (!CUSTOM_BASE) {
+      const bundled = useBundled();
+      if (bundled) return bundled;
+    }
+    if (Date.now() - schedFailAt < FAIL_BACKOFF_MS) {
+      if (schedEntry && schedUsable(schedEntry.data)) return schedEntry.data;
+      const bundled = useBundled();
+      if (bundled) return bundled;
+      throw new Error('schedule index unavailable');
+    }
+    try {
+      const data = await fetchJSON(`${DATA_BASE}/schedule_index.json`);
+      if (!schedUsable(data)) throw new Error('schedule index stale');
+      schedEntry = { data, time: Date.now() };
+      return data;
+    } catch (e) {
+      schedFailAt = Date.now();
+      if (schedEntry && schedUsable(schedEntry.data)) return schedEntry.data;
+      const bundled = useBundled();
+      if (bundled) return bundled;
+      throw e;
+    }
+  })().finally(() => { schedLoading = null; });
+  return schedLoading;
 }
 async function getShardStartIds() {
   const meta = await getMetadata().catch(() => null);
@@ -1307,26 +1373,60 @@ function collectArgs(fieldNode, variables) {
  *  - TTL caches: page 5min, count 30min, entities 2min, raw_json LRU 30min.
  */
 
+/* Expression indexes the WHERE/ORDER shapes rely on. `COALESCE(a.type,'ANIME')`
+ * in every page query defeats the plain status/format/season indexes, so
+ * filtered+sorted rails fell back to full scans + TEMP B-TREEs (or 100ms+).
+ * IF NOT EXISTS keeps this idempotent across release swaps. */
+const QUERY_INDEXES = [
+  ['idx_anime_type_status_pop', `CREATE INDEX IF NOT EXISTS idx_anime_type_status_pop ON anime(COALESCE(type,'ANIME'), status, popularity)`],
+  ['idx_anime_type_status_end', `CREATE INDEX IF NOT EXISTS idx_anime_type_status_end ON anime(COALESCE(type,'ANIME'), status, end_year, end_month, end_day)`],
+  ['idx_anime_type_status_start', `CREATE INDEX IF NOT EXISTS idx_anime_type_status_start ON anime(COALESCE(type,'ANIME'), status, start_year, start_month, start_day)`],
+  ['idx_anime_type_format_score', `CREATE INDEX IF NOT EXISTS idx_anime_type_format_score ON anime(COALESCE(type,'ANIME'), format, average_score)`],
+  ['idx_anime_type_format_pop', `CREATE INDEX IF NOT EXISTS idx_anime_type_format_pop ON anime(COALESCE(type,'ANIME'), format, popularity)`],
+  ['idx_anime_type_season_pop', `CREATE INDEX IF NOT EXISTS idx_anime_type_season_pop ON anime(COALESCE(type,'ANIME'), season, season_year, popularity)`],
+  ['idx_anime_id_mal', `CREATE INDEX IF NOT EXISTS idx_anime_id_mal ON anime(id_mal)`],
+];
 let turso;
+let tursoInitP = null;
 function tursoClient() {
   if (turso !== undefined) return turso;
   try {
     const url = ((typeof process !== 'undefined' && process.env?.TURSO_URL) || '').trim();
     const token = ((typeof process !== 'undefined' && process.env?.TURSO_AUTH_TOKEN) || '').trim();
     turso = (url && token) ? createClient({ url, authToken: token }) : null;
-    if (turso) {
-      // Local-file tuning: the DB is 1.5GB of mostly random PK/child-table
-      // lookups. A 128MB page cache + mmap reads keep hot pages out of
-      // repeated read() syscalls (default cache is only 2MB). Fire-and-
-      // forget: pragmas are per-connection and must never fail startup.
-      void (async () => {
-        try { await turso.execute('PRAGMA cache_size=-131072'); } catch { /* read-only fs */ }
-        try { await turso.execute('PRAGMA mmap_size=268435456'); } catch { /* unsure */ }
-        try { await turso.execute('PRAGMA temp_store=MEMORY'); } catch { /* unsure */ }
-      })();
-    }
   } catch { turso = null; }
   return turso;
+}
+function initTurso(c) {
+  if (tursoInitP) return tursoInitP;
+  tursoInitP = (async () => {
+    // Local-file tuning: the DB is 1.5GB of mostly random PK/child-table
+    // lookups. A 128MB page cache + mmap reads keep hot pages out of
+    // repeated read() syscalls (default cache is only 2MB). Awaited once.
+    for (const p of ['PRAGMA busy_timeout=10000', 'PRAGMA cache_size=-131072', 'PRAGMA mmap_size=268435456', 'PRAGMA temp_store=MEMORY']) {
+      try { await c.execute(p); } catch { /* read-only fs / remote backend */ }
+    }
+    try {
+      const names = QUERY_INDEXES.map(([n]) => `'${n}'`).join(',');
+      const rs = await c.execute(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name IN (${names})`);
+      let made = 0;
+      if (Number(rs.rows[0]?.n || 0) < QUERY_INDEXES.length) {
+        for (const [, sql] of QUERY_INDEXES) {
+          try { await c.execute(sql); made++; } catch (e) { dbg('ensureIndex', e); }
+        }
+      }
+      // Without planner stats SQLite picks equal-looking expression indexes
+      // and falls back to TEMP B-TREEs; ANALYZE is one-time per release.
+      const st = await c.execute(`SELECT 1 AS x FROM sqlite_master WHERE name='sqlite_stat1'`);
+      if (made || !st.rows.length) { try { await c.execute('ANALYZE'); } catch { /* read-only */ } }
+    } catch { /* remote/older DB without sqlite_master access */ }
+  })();
+  return tursoInitP;
+}
+async function dbClient() {
+  const c = tursoClient();
+  if (c) await initTurso(c);
+  return c;
 }
 
 /* Turso is the primary DB. When TURSO_REQUIRED=1, GraphQL never falls back
@@ -1347,15 +1447,22 @@ function dbg(where, e) {
 }
 
 /* ------------------------------- caches ----------------------------------- */
-const COUNT_TTL_MS = 30 * 60 * 1000;  // totals move only on the daily sync
-const PAGE_TTL_MS = 30 * 60 * 1000;  // airing/page rails move slowly; keep warm longer
-const ENTITY_TTL_MS = 2 * 60 * 1000;  // Character/Staff/Studio/Airing lookups
-const RAW_TTL_MS = 30 * 60 * 1000;    // parsed raw_json LRU (heavy 350KB blobs)
-const MAX_CACHE_ENTRIES = 120;        // per cache; bounded RAM on the lambda
+const envMs = (k, d) => {
+  const v = Number(typeof process !== 'undefined' && process.env?.[k]);
+  return Number.isFinite(v) && v > 0 ? v : d;
+};
+const COUNT_TTL_MS = envMs('COUNT_TTL_MS', 30 * 60 * 1000);  // totals move only on the daily sync
+const PAGE_TTL_MS = envMs('PAGE_TTL_MS', 30 * 60 * 1000);    // airing/page rails move slowly; keep warm longer
+const ENTITY_TTL_MS = envMs('ENTITY_TTL_MS', 2 * 60 * 1000); // Character/Staff/Studio/Airing lookups
+const RAW_TTL_MS = envMs('RAW_TTL_MS', 30 * 60 * 1000);      // parsed raw_json LRU (heavy 350KB blobs)
+const MAX_CACHE_ENTRIES = Math.min(envMs('MAX_CACHE_ENTRIES', 120), 2000); // per cache; bounded RAM
+/* Parsed full media objects are ~100KB+ each in RAM; keep their LRU far
+ * smaller than the lightweight page/count caches even when MAX is raised. */
+const RAW_CACHE_ENTRIES = Math.min(MAX_CACHE_ENTRIES, 240);
 const countCache = new Map();
 const pageCache = new Map();
 const entityCache = new Map();
-const rawCache = new Map(); // id -> { raw, time }
+const rawCache = new Map(); // `r${id}` -> { data, time }
 function cacheGet(map, key, ttl) {
   const e = map.get(key);
   if (!e) return undefined;
@@ -1368,6 +1475,18 @@ function cacheSet(map, key, data) {
     const oldest = map.keys().next().value;
     map.delete(oldest);
   }
+}
+function rawCacheGet(id) {
+  const key = `r${id}`;
+  const e = rawCache.get(key);
+  if (!e) return undefined;
+  if (Date.now() - e.time > RAW_TTL_MS) { rawCache.delete(key); return undefined; }
+  return e.data;
+}
+function rawCacheSet(id, data) {
+  const key = `r${id}`;
+  rawCache.set(key, { data, time: Date.now() });
+  if (rawCache.size > RAW_CACHE_ENTRIES) rawCache.delete(rawCache.keys().next().value);
 }
 function countCacheKey(clause, args) {
   return `c:${clause}|${JSON.stringify(args)}`;
@@ -1444,10 +1563,13 @@ function numFilter(col, v, op, where, args) {
   where.push(`${col} ${op} ?`);
   args.push(v);
 }
-function tursoWhere(fargs) {
+function tursoWhere(fargs, opts) {
   const where = [`COALESCE(a.type,'ANIME') = 'ANIME'`];
   const args = [];
   const a = fargs;
+  // COUNT(*) needs membership sets (IN subquery) rather than a correlated
+  // EXISTS checked for all ~23k rows: 26ms -> ~5ms per uncached genre count.
+  const countMode = !!opts?.forCount;
   if (a.type && a.type !== 'ANIME') return { where: ['1 = 0'], args: [] };
   if (a.id !== undefined) { where.push('a.id = ?'); args.push(a.id); }
   if (a.id_in) { where.push(`a.id IN (${a.id_in.map(() => '?').join(',')})`); args.push(...a.id_in); }
@@ -1458,11 +1580,31 @@ function tursoWhere(fargs) {
   if (a.idMal_not !== undefined) { where.push('(a.id_mal IS NULL OR a.id_mal != ?)'); args.push(a.idMal_not); }
   if (a.idMal_not_in) { where.push(`(a.id_mal IS NULL OR a.id_mal NOT IN (${a.idMal_not_in.map(() => '?').join(',')}))`); args.push(...a.idMal_not_in); }
   if (a.search) searchWhere(a.search, where, args);
-  if (a.genre) { where.push(`EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE = ?)`); args.push(a.genre); }
-  if (a.genre_in) { where.push(`EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE IN (${a.genre_in.map(() => '?').join(',')}))`); args.push(...a.genre_in); }
+  if (a.genre) {
+    where.push(countMode
+      ? `a.id IN (SELECT ag.anime_id FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE g.name COLLATE NOCASE = ?)`
+      : `EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE = ?)`);
+    args.push(a.genre);
+  }
+  if (a.genre_in) {
+    where.push(countMode
+      ? `a.id IN (SELECT ag.anime_id FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE g.name COLLATE NOCASE IN (${a.genre_in.map(() => '?').join(',')}))`
+      : `EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE IN (${a.genre_in.map(() => '?').join(',')}))`);
+    args.push(...a.genre_in);
+  }
   if (a.genre_not_in) { where.push(`NOT EXISTS (SELECT 1 FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id = a.id AND g.name COLLATE NOCASE IN (${a.genre_not_in.map(() => '?').join(',')}))`); args.push(...a.genre_not_in); }
-  if (a.tag) { where.push(`EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name = ?)`); args.push(a.tag); }
-  if (a.tag_in) { where.push(`EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name IN (${a.tag_in.map(() => '?').join(',')}))`); args.push(...a.tag_in); }
+  if (a.tag) {
+    where.push(countMode
+      ? `a.id IN (SELECT at.anime_id FROM anime_tags at WHERE at.tag_name = ?)`
+      : `EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name = ?)`);
+    args.push(a.tag);
+  }
+  if (a.tag_in) {
+    where.push(countMode
+      ? `a.id IN (SELECT at.anime_id FROM anime_tags at WHERE at.tag_name IN (${a.tag_in.map(() => '?').join(',')}))`
+      : `EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name IN (${a.tag_in.map(() => '?').join(',')}))`);
+    args.push(...a.tag_in);
+  }
   if (a.tag_not_in) { where.push(`NOT EXISTS (SELECT 1 FROM anime_tags at WHERE at.anime_id = a.id AND at.tag_name IN (${a.tag_not_in.map(() => '?').join(',')}))`); args.push(...a.tag_not_in); }
   if (a.tagCategory_in) { where.push(`EXISTS (SELECT 1 FROM anime_tags at JOIN tags t ON t.name = at.tag_name WHERE at.anime_id = a.id AND t.category IN (${a.tagCategory_in.map(() => '?').join(',')}))`); args.push(...a.tagCategory_in); }
   if (a.tagCategory) { where.push(`EXISTS (SELECT 1 FROM anime_tags at JOIN tags t ON t.name = at.tag_name WHERE at.anime_id = a.id AND t.category = ?)`); args.push(a.tagCategory); }
@@ -1587,6 +1729,7 @@ function planProjection(mediaNode, fragments) {
   const cols = new Set();
   const children = new Set();
   let needNextAiringCols = false;
+  let needStatusEvidence = false;
   const walk = (nodes, prefix) => {
     for (const s of nodes) {
       if (s.name.value === '__typename') continue;
@@ -1612,11 +1755,16 @@ function planProjection(mediaNode, fragments) {
         if (!prefix && ASSEMBLER_FIELDS.has(s.name.value)) { children.add(s.name.value); continue; }
         if (!(path in COL_FIELDS)) return null;
         cols.add(COL_FIELDS[path]);
+        if (path === 'status') needStatusEvidence = true;
       }
     }
     return true;
   };
   if (walk(sels, '') === null) return null;
+  // effectiveStatus() derives live status from aired schedule rows (same as
+  // the raw_json path); without them a projected NOT_YET_RELEASED title whose
+  // episodes already aired (raw snapshot lag) never flips to RELEASING.
+  if (needStatusEvidence) children.add('airingSchedule');
   if (needNextAiringCols) {
     cols.add('a.next_airing_episode AS next_airing_episode');
     cols.add('a.next_airing_at AS next_airing_at');
@@ -1636,6 +1784,8 @@ function rowToMedia(row) {
     'isAdult', 'isLocked', 'modNotes', 'autoCreateForumThread', 'isRecommendationBlocked',
     'isReviewBlocked', 'updatedAt'];
   for (const k of simple) if (k in row) m[k] = row[k];
+  // anime.updated_at is a TEXT column in SQLite; AniList's updatedAt is Int.
+  if ('updatedAt' in row && row.updatedAt != null) m.updatedAt = Number(row.updatedAt) || 0;
   if ('type' in row && row.type) m.type = row.type;
   if ('isAdult' in row && row.isAdult !== null && row.isAdult !== undefined) m.isAdult = !!row.isAdult;
   if ('isLicensed' in row && row.isLicensed !== null && row.isLicensed !== undefined) m.isLicensed = !!row.isLicensed;
@@ -1743,7 +1893,7 @@ function inPlaceholders(n) { return Array.from({ length: n }, () => '?').join(',
 
 async function batchExecute(stmts) {
   // One round trip for N statements; falls back to parallel executes.
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) throw new Error('no turso client');
   if (stmts.length === 1) return [await c.execute(stmts[0])];
   try {
@@ -1753,18 +1903,27 @@ async function batchExecute(stmts) {
   }
 }
 
-// Fetch nested Media nodes (relations.node, mediaRecommendation) honoring the
-// client's sub-selection: projected columns when possible, raw_json otherwise.
-async function fetchNestedMedia(ids, mediaSelNode, fragments) {
+// Fetch nested Media nodes (relations.node, mediaRecommendation, airing
+// schedule parents) honoring the client's sub-selection: projected columns +
+// batched child assembly when possible, raw_json only as the last resort.
+async function fetchNestedMedia(ids, mediaSelNode, fragments, variables) {
   const uniq = [...new Set(ids)].filter((x) => x != null).sort((a, b) => a - b);
   if (!uniq.length) return new Map();
   const out = new Map();
   const proj = planProjection(mediaSelNode, fragments);
-  const hasChildren = proj && proj.children.length > 0;
-  if (proj && !hasChildren) {
+  if (proj) {
+    const items = [];
     for (const chunk of chunkIds(uniq)) {
       const rs = await batchExecute([{ sql: `SELECT ${proj.cols.join(', ')} FROM anime a WHERE a.id IN (${inPlaceholders(chunk.length)})`, args: chunk }]);
-      for (const row of rs[0].rows) out.set(row.id, rowToMedia(row));
+      for (const row of rs[0].rows) {
+        const m = rowToMedia(row);
+        out.set(m.id, m);
+        items.push(m);
+      }
+    }
+    if (proj.children.length && mediaSelNode && items.length) {
+      try { await assembleChildren(items, proj.children, mediaSelNode, fragments, variables || {}); }
+      catch (e) { dbg('nestedAssemble', e); }
     }
     return out;
   }
@@ -1772,12 +1931,11 @@ async function fetchNestedMedia(ids, mediaSelNode, fragments) {
   for (const chunk of chunkIds(uniq)) {
     const rs = await batchExecute([{ sql: `SELECT id, raw_json FROM anime WHERE id IN (${inPlaceholders(chunk.length)})`, args: chunk }]);
     for (const r of rs[0].rows) {
-      const cached = rawCache.get(r.id);
-      if (cached && Date.now() - cached.time < RAW_TTL_MS) { out.set(r.id, cached.data); continue; }
+      const cached = rawCacheGet(r.id);
+      if (cached) { out.set(r.id, cached); continue; }
       try {
         const media = asExactMedia(JSON.parse(r.raw_json));
-        rawCache.set(r.id, { data: media, time: Date.now() });
-        if (rawCache.size > MAX_CACHE_ENTRIES) rawCache.delete(rawCache.keys().next().value);
+        rawCacheSet(r.id, media);
         out.set(r.id, media);
       } catch { /* skip bad row */ }
     }
@@ -1796,12 +1954,11 @@ async function fetchRawMediaByIds(ids) {
   for (const chunk of chunkIds(uniq)) {
     const rs = await batchExecute([{ sql: `SELECT id, raw_json FROM anime WHERE id IN (${inPlaceholders(chunk.length)})`, args: chunk }]);
     for (const r of rs[0].rows) {
-      const cached = rawCache.get(r.id);
-      if (cached && Date.now() - cached.time < RAW_TTL_MS) { out.set(r.id, cached.data); continue; }
+      const cached = rawCacheGet(r.id);
+      if (cached) { out.set(r.id, cached); continue; }
       try {
         const media = asExactMedia(JSON.parse(r.raw_json));
-        rawCache.set(r.id, { data: media, time: Date.now() });
-        if (rawCache.size > MAX_CACHE_ENTRIES) rawCache.delete(rawCache.keys().next().value);
+        rawCacheSet(r.id, media);
         out.set(r.id, media);
       } catch { /* skip bad row */ }
     }
@@ -1829,7 +1986,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
 
   const q = inPlaceholders(ids.length);
   if (children.includes('genres')) {
-    add('genres', `SELECT ag.anime_id, g.name FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id IN (${q}) ORDER BY ag.rowid`, ids);
+    add('genres', `SELECT ag.anime_id, g.name FROM anime_genres ag JOIN genres g ON g.id = ag.genre_id WHERE ag.anime_id IN (${q}) ORDER BY ag.anime_id, g.name COLLATE NOCASE`, ids);
   }
   if (children.includes('tags')) {
     add('tags', `SELECT at.anime_id, at.tag_name, at.tag_rank, t.id AS t_id, t.description AS t_desc, t.category AS t_cat, t.is_general_spoiler AS t_gs, t.is_media_spoiler AS t_ms, t.is_adult AS t_ad FROM anime_tags at LEFT JOIN tags t ON t.name = at.tag_name WHERE at.anime_id IN (${q}) ORDER BY at.tag_rank DESC, at.rowid`, ids);
@@ -1862,7 +2019,35 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
     add('stats', `SELECT anime_id, score_distribution, rankings FROM statistics WHERE anime_id IN (${q})`, ids);
   }
   if (children.includes('airingSchedule')) {
-    add('airingSchedule', `SELECT anime_id, id, episode, airing_at FROM airing_schedule WHERE anime_id IN (${q}) ORDER BY anime_id, episode`, ids);
+    const explicitAiring = mediaSels.some((s) => s.name.value === 'airingSchedule' && s.selectionSet);
+    if (explicitAiring) {
+      add('airingSchedule', `SELECT anime_id, id, episode, airing_at FROM airing_schedule WHERE anime_id IN (${q}) ORDER BY anime_id, episode`, ids);
+    } else {
+      // Implicit rows only feed nextAiringLive: a snapshot airingAt in the
+      // future already answers it, and past rows never do. Fetching every
+      // episode timeline for 24 page items cost ~15-20ms per page in native
+      // row conversion.
+      const nowSec = Math.floor(Date.now() / 1000);
+      const wantsNextAiring = mediaSels.some((s) => s.name.value === 'nextAiringEpisode');
+      const statusRequested = mediaSels.some((s) => s.name.value === 'status' && !s.selectionSet);
+      const airIds = wantsNextAiring ? items.filter((m) => {
+        const na = m.nextAiringEpisode;
+        return !(na && typeof na === 'object' && na.airingAt > nowSec);
+      }).map((m) => m.id) : [];
+      if (airIds.length) {
+        add('airingSchedule', `SELECT anime_id, id, episode, airing_at FROM airing_schedule WHERE anime_id IN (${inPlaceholders(airIds.length)}) AND airing_at > ? ORDER BY anime_id, episode`, [...airIds, nowSec]);
+      }
+      if (statusRequested) {
+        // effectiveStatus reads past rows too; fetch a per-anime aggregate
+        // instead of the full timeline.
+        const evIds = items
+          .filter((m) => m.status === 'NOT_YET_RELEASED' || m.status === 'RELEASING')
+          .map((m) => m.id);
+        if (evIds.length) {
+          add('airingEvidence', `SELECT anime_id, MIN(airing_at) AS first_at, MAX(episode) AS max_ep FROM airing_schedule WHERE anime_id IN (${inPlaceholders(evIds.length)}) AND airing_at <= ? GROUP BY anime_id`, [...evIds, nowSec]);
+        }
+      }
+    }
   }
   if (children.includes('reviews')) {
     add('reviews', `SELECT id, anime_id, user_id, user_name, summary, rating, user_rating, score, body, created_at, site_url FROM reviews WHERE anime_id IN (${q}) ORDER BY rating DESC, rowid`, ids);
@@ -1958,7 +2143,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
         if (src) relNodeSel = { selectionSet: src.selectionSet };
       }
       const mediaMap = relIds.length
-        ? await fetchNestedMedia(relIds, relNodeSel, fragments)
+        ? await fetchNestedMedia(relIds, relNodeSel, fragments, variables)
         : new Map();
       // Honor relationType(version:) — versioned values ride along when the
       // relations table carries them, else the stored base stands (idempotent).
@@ -2081,7 +2266,7 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
         }
       }
       const targets = items.flatMap((m) => (m._recIds || []).map((x) => x.target));
-      const mediaMap = targets.length ? await fetchNestedMedia(targets, recNodeSel, fragments) : new Map();
+      const mediaMap = targets.length ? await fetchNestedMedia(targets, recNodeSel, fragments, variables) : new Map();
       for (const m of items) {
         if (!m.recommendations) continue;
         const byId = new Map((m._recIds || []).map((x) => [x.recId, x.target]));
@@ -2141,13 +2326,21 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
           timeUntilAiring: Math.max(0, (r.airing_at || 0) - now), mediaId: r.anime_id,
         });
       }
+      const evidence = new Map();
+      for (const r of results.get('airingEvidence') || []) {
+        if (r.first_at != null) evidence.set(r.anime_id, r);
+      }
       for (const m of items) {
         let list = grouped.get(m.id) || [];
         if ((args.sort || '').includes('TIME_UNTIL')) list = [...list].sort((a, b) => a.airingAt - b.airingAt);
         // Keep the full timeline for nextAiringLive/normMediaAiring: the
         // paginated connection below only carries one page (oldest rows for
         // long-running shows), which blinded nextAiringEpisode.
-        Object.defineProperty(m, '__airingAll', { value: list, enumerable: false, configurable: true });
+        const ev = evidence.get(m.id);
+        const timeline = ev
+          ? [...list, { __typename: 'AiringSchedule', id: null, episode: ev.max_ep ?? 1, airingAt: ev.first_at, timeUntilAiring: 0, mediaId: m.id }]
+          : list;
+        Object.defineProperty(m, '__airingAll', { value: timeline, enumerable: false, configurable: true });
         const { list: sliced, pageInfo } = sliceConn(list, { perPage: 50, ...args });
         m.airingSchedule = {
           __typename: 'AiringScheduleConnection',
@@ -2193,10 +2386,12 @@ async function assembleChildren(items, children, mediaFieldNode, fragments, vari
 
 /* ----------------------------- page execution ----------------------------- */
 async function runPageQuery(fargs, page, perPage, proj, mediaFieldNode, fragments, variables) {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   const { where, args } = tursoWhere(fargs);
   const clause = where.join(' AND ');
+  const countWhere = tursoWhere(fargs, { forCount: true });
+  const countClause = countWhere.where.join(' AND ');
   const filterArgs = [...args]; // WHERE-only args for the COUNT probe
   let order = tursoOrderClause(fargs.sort);
   if (fargs.search && !fargs.sort) {
@@ -2204,9 +2399,12 @@ async function runPageQuery(fargs, page, perPage, proj, mediaFieldNode, fragment
     order = `CASE WHEN lower(coalesce(a.title_romaji,'')) = ? OR lower(coalesce(a.title_english,'')) = ? OR lower(coalesce(a.title_native,'')) = ? THEN 0 ELSE 1 END, ${order}`;
     args.push(q, q, q); // ORDER-only args: must NOT leak into the COUNT query
   }
-  const projKey = proj ? `cols:${proj.cols.length}` : 'raw';
+  const projKey = proj ? proj.cols.join('|') : 'raw';
   const childrenKey = proj ? [...proj.children].sort().join(',') : '';
-  const pKey = pageCacheKey(clause, args, order, page, perPage, projKey, childrenKey);
+  // Nested connection args (perPage/sort) come from variables; include them so
+  // two selections with different nested args cannot share a cached page.
+  const varKey = proj && proj.children.length ? `|${JSON.stringify(variables || {})}` : '';
+  const pKey = pageCacheKey(clause, args, order, page, perPage, projKey, childrenKey + varKey);
   const hit = cacheGet(pageCache, pKey, PAGE_TTL_MS);
   if (hit) return hit;
   const cKey = countCacheKey(clause, filterArgs);
@@ -2218,7 +2416,7 @@ async function runPageQuery(fargs, page, perPage, proj, mediaFieldNode, fragment
   // Round trip 1: COUNT + page rows together.
   const stmts = [];
   const stmtKeys = [];
-  if (cachedTotal === undefined) { stmts.push({ sql: `SELECT COUNT(*) AS n FROM anime a WHERE ${clause}`, args: filterArgs }); stmtKeys.push('count'); }
+  if (cachedTotal === undefined) { stmts.push({ sql: `SELECT COUNT(*) AS n FROM anime a WHERE ${countClause}`, args: countWhere.args }); stmtKeys.push('count'); }
   stmts.push({ sql: dataSql, args: dataArgs }); stmtKeys.push('data');
   let rss;
   try {
@@ -2280,7 +2478,7 @@ async function runPageQueryLike(fargs, page, perPage, proj, mediaFieldNode, frag
     order = `CASE WHEN lower(coalesce(a.title_romaji,'')) = ? OR lower(coalesce(a.title_english,'')) = ? OR lower(coalesce(a.title_native,'')) = ? THEN 0 ELSE 1 END, ${order}`;
     fb.args.push(q, q, q);
   }
-  const projKey = proj ? `cols:${proj.cols.length}` : 'raw';
+  const projKey = proj ? proj.cols.join('|') : 'raw';
   const childrenKey = proj ? [...proj.children].sort().join(',') : '';
   const pKey = pageCacheKey(clause, fb.args, order, page, perPage, `${projKey}:like`, childrenKey);
   const hit = cacheGet(pageCache, pKey, PAGE_TTL_MS);
@@ -2314,7 +2512,7 @@ async function runPageQueryLike(fargs, page, perPage, proj, mediaFieldNode, frag
 
 /* --------------------------- single Media fetch --------------------------- */
 async function tursoMediaByArgs(args, mediaFieldNode, fragments, variables) {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   const proj = planProjection(mediaFieldNode, fragments);
   const select = proj ? proj.cols.join(', ') : 'a.id AS id, a.raw_json AS raw_json';
@@ -2323,14 +2521,10 @@ async function tursoMediaByArgs(args, mediaFieldNode, fragments, variables) {
     if (!row) return null;
     if (proj) return rowToMedia(row);
     // raw path with LRU (raw_json blobs are ~350KB — cache parses, not fetches)
-    const key = `r${row.id}`;
-    let m;
-    const cch = rawCache.get(key);
-    if (cch && Date.now() - cch.time < RAW_TTL_MS) m = cch.data;
-    else {
+    let m = rawCacheGet(row.id);
+    if (!m) {
       m = asExactMedia(JSON.parse(row.raw_json));
-      rawCache.set(key, { data: m, time: Date.now() });
-      if (rawCache.size > MAX_CACHE_ENTRIES) rawCache.delete(rawCache.keys().next().value);
+      rawCacheSet(row.id, m);
     }
     return m;
   };
@@ -2346,23 +2540,52 @@ async function tursoMediaByArgs(args, mediaFieldNode, fragments, variables) {
     const rs2 = await c.execute({ sql: `SELECT ${select} FROM anime a WHERE a.id = ?`, args: [id] });
     row = rs2.rows[0] || null;
   } else if (args.search) {
-    const where = [`COALESCE(a.type,'ANIME') = 'ANIME'`];
-    const wargs = [];
-    searchWhere(args.search, where, wargs);
-    const q = String(args.search).toLowerCase().trim();
-    const order = `CASE WHEN lower(coalesce(a.title_romaji,'')) = ? OR lower(coalesce(a.title_english,'')) = ? OR lower(coalesce(a.title_native,'')) = ? THEN 0 ELSE 1 END, popularity DESC NULLS LAST`;
-    const sql = `SELECT ${select} FROM anime a WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT 1`;
-    try {
-      const rs = await c.execute({ sql, args: [...wargs, q, q, q] });
-      row = rs.rows[0] || null;
-    } catch (e) {
-      // FTS unavailable on this DB → LIKE retry
-      if (hasCJK(args.search)) throw e;
-      const fb = [`COALESCE(a.type,'ANIME') = 'ANIME'`];
-      const fbArgs = [];
-      searchWhereLikeOnly(args.search, fb, fbArgs);
-      const rs = await c.execute({ sql: `SELECT ${select} FROM anime a WHERE ${fb.join(' AND ')} ORDER BY ${order} LIMIT 1`, args: [...fbArgs, q, q, q] });
-      row = rs.rows[0] || null;
+    const hardFilters = !!(args.tagCategory || args.tagCategory_in || args.tagCategory_not_in
+      || args.minimumTagRank !== undefined || args.isLicensed !== undefined);
+    const idx = freshIndex(indexEntry) ? indexEntry.data : null;
+    if (idx && !hardFilters) {
+      // Mirror the Page(search:) relevance ranking against the already-warm
+      // in-memory index: avoids a ~70ms LIKE scan of the whole anime table
+      // and the native-libsql-crashing FTS MATCH attempt.
+      const sTok = searchTokens(args.search).filter((t) => t.length > 1);
+      const pool = searchCandidateEntries(idx, sTok) ?? idx;
+      const ranked = pool
+        .map((e) => ({ e, s: searchScore(e, args.search, sTok) }))
+        .filter((x) => x.s >= 0 && matchMedia(x.e, null, args, sTok));
+      if (ranked.length) {
+        const sorts = (Array.isArray(args.sort) ? args.sort : (args.sort ? [args.sort] : []))
+          .filter((s) => s && s !== 'SEARCH_MATCH');
+        let best = ranked[0].e;
+        if (sorts.length) {
+          const es = ranked.map((x) => x.e);
+          sortIndexRows(es, sorts);
+          best = es[0];
+        } else {
+          ranked.sort((a, b) => (b.s - a.s) || ((b.e.popularity || 0) - (a.e.popularity || 0)));
+          best = ranked[0].e;
+        }
+        const rs2 = await c.execute({ sql: `SELECT ${select} FROM anime a WHERE a.id = ?`, args: [best.id] });
+        row = rs2.rows[0] || null;
+      }
+    } else {
+      const where = [`COALESCE(a.type,'ANIME') = 'ANIME'`];
+      const wargs = [];
+      searchWhere(args.search, where, wargs);
+      const q = String(args.search).toLowerCase().trim();
+      const order = `CASE WHEN lower(coalesce(a.title_romaji,'')) = ? OR lower(coalesce(a.title_english,'')) = ? OR lower(coalesce(a.title_native,'')) = ? THEN 0 ELSE 1 END, popularity DESC NULLS LAST`;
+      const sql = `SELECT ${select} FROM anime a WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT 1`;
+      try {
+        const rs = await c.execute({ sql, args: [...wargs, q, q, q] });
+        row = rs.rows[0] || null;
+      } catch (e) {
+        // FTS unavailable on this DB → LIKE retry
+        if (hasCJK(args.search)) throw e;
+        const fb = [`COALESCE(a.type,'ANIME') = 'ANIME'`];
+        const fbArgs = [];
+        searchWhereLikeOnly(args.search, fb, fbArgs);
+        const rs = await c.execute({ sql: `SELECT ${select} FROM anime a WHERE ${fb.join(' AND ')} ORDER BY ${order} LIMIT 1`, args: [...fbArgs, q, q, q] });
+        row = rs.rows[0] || null;
+      }
     }
   } else return null;
 
@@ -2440,7 +2663,7 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
     // Hydrate from the local SQLite (raw_json LRU) — no shard downloads.
     let byId;
     try {
-      byId = await fetchNestedMedia(slice.map((e) => e.id), mediaFieldNode, fragments);
+      byId = await fetchNestedMedia(slice.map((e) => e.id), mediaFieldNode, fragments, variables);
     } catch (e) {
       if (tursoRequired()) throw tursoUnavailable(`Turso search hydrate failed: ${e.message || e}`);
       const rows = await getAnimeBatch(slice.map((e) => e.id));
@@ -2452,6 +2675,11 @@ async function resolvePage(fieldNode, fragments, variables, pageArgs) {
   // AniList allows args on Page or on media — merge both
   const page = fargs.page || 1;
   const perPage = Math.min(fargs.perPage || 25, 50);
+  // Schedule-only Page queries (Miruro home schedule, schedulers) have no
+  // media connection: skip the COUNT + media page SQL entirely.
+  if (!mediaFieldNode) {
+    return await pageOut(fieldNode, fragments, [], 0, page, perPage, variables);
+  }
 
   // Fast path: Turso is the primary DB (indexed SQL). Only when the remote
   // is fully bootstrapped (tursoReady) do we serve from it; partial data
@@ -2563,7 +2791,7 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
   } else {
   // Past-airing / not-index-covered queries: read airing_schedule straight
   // from local SQLite. No shard downloads.
-  const c = tursoClient();
+  const c = await dbClient();
   if (c) {
     const where = [];
     const wargs = [];
@@ -2638,7 +2866,7 @@ async function resolvePageAiringSchedules(fieldNode, fragments, variables, page,
     // Hydrate the visible media from local SQLite (no shard downloads).
     let got = [];
     try {
-      got = [...(await fetchNestedMedia(needIds, mediaSelNode, fragments)).values()];
+      got = [...(await fetchNestedMedia(needIds, mediaSelNode, fragments, variables)).values()];
     } catch (e) {
       if (tursoRequired()) throw tursoUnavailable(`Turso airing media hydrate failed: ${e.message || e}`);
       got = await getAnimeBatch(needIds).catch(() => []);
@@ -2664,10 +2892,12 @@ async function pageOut(fieldNode, fragments, paged, total, page, perPage, variab
   // whenever the catalog actually holds schedule rows).
   let effTotal = total;
   if (airSel && !hasMedia) {
+    // Catalog holds upcoming schedule rows -> AniList's clamped estimate.
+    // Never pull the 18MB search index into a schedule-only query for this.
     try {
-      const index = await getSearchIndex();
-      effTotal = index.some((e) => e.status === 'RELEASING') ? 5000 : 0;
-    } catch { effTotal = airRows.length ? 5000 : 0; }
+      const sched = await getScheduleIndex();
+      effTotal = (Array.isArray(sched?.rows) && sched.rows.length) || airRows?.length ? 5000 : 0;
+    } catch { effTotal = airRows?.length ? 5000 : 0; }
   }
   for (const s of selections) {
     if (s.kind !== Kind.FIELD) continue;
@@ -2687,7 +2917,7 @@ async function pageOut(fieldNode, fragments, paged, total, page, perPage, variab
 
 /* ------------- indexed entity lookups (Character/Staff/Studio) ------------ */
 async function tursoCharacter(args) {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   let rs;
   if (args.id) rs = await c.execute({ sql: `SELECT * FROM characters WHERE id = ?`, args: [args.id] });
@@ -2707,7 +2937,7 @@ async function tursoCharacter(args) {
   return charFromRow(r);
 }
 async function tursoStaff(args) {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   let rs;
   if (args.id) rs = await c.execute({ sql: `SELECT * FROM staff WHERE id = ?`, args: [args.id] });
@@ -2727,7 +2957,7 @@ async function tursoStaff(args) {
   return staffFromRow(r);
 }
 async function tursoStudio(args) {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   let rs;
   if (args.id) rs = await c.execute({ sql: `SELECT * FROM studios WHERE id = ?`, args: [args.id] });
@@ -2751,7 +2981,7 @@ async function tursoHealth() {
       if (host.startsWith(p)) { host = host.slice(p.length); break; }
     }
     out.host = host.split('?')[0].split('/')[0] || null;
-    const c = tursoClient();
+    const c = await dbClient();
     if (!c) return out;
     const withTimeout = (p, ms) => Promise.race([
       p, new Promise((_, rej) => setTimeout(() => rej(new Error('health timeout')), ms))]);
@@ -2773,14 +3003,14 @@ async function tursoHealth() {
 }
 async function tursoHasRows(table) {
   try {
-    const c = tursoClient();
+    const c = await dbClient();
     if (!c) return false;
     const rs = await c.execute({ sql: `SELECT COUNT(*) AS n FROM ${table}`, args: [] });
     return Number(rs.rows[0]?.n || 0) > 0;
   } catch { return false; }
 }
 async function tursoAiring(args) {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   let rs;
   if (args.id) rs = await c.execute({ sql: `SELECT * FROM airing_schedule WHERE id = ?`, args: [args.id] });
@@ -2798,7 +3028,7 @@ async function tursoReady() {
   if (tursoReadyCache && Date.now() - tursoReadyCache.time < CACHE_TTL_MS) return tursoReadyCache.ok;
   let ok = false;
   try {
-    const c = tursoClient();
+    const c = await dbClient();
     if (c) {
       const rs = await c.execute({ sql: `SELECT value FROM sync_state WHERE key = 'bootstrap_complete'`, args: [] });
       ok = rs.rows[0]?.value === '1';
@@ -2814,7 +3044,7 @@ async function tursoTry(fn) {
   } catch { return null; }
 }
 async function tursoTags() {
-  const c = tursoClient();
+  const c = await dbClient();
   if (!c) return null;
   const rs = await c.execute({ sql: `SELECT id, name, description, category, rank, is_general_spoiler, is_media_spoiler, is_adult FROM tags ORDER BY name`, args: [] });
   return rs.rows.map((r) => ({
@@ -3333,8 +3563,9 @@ export default async function handler(req, res) {
 /* Test-only surface (scripts/test_api.mjs) — not part of the public API. */
 export const __test = { tursoWhere, matchMedia, indexToMedia, canServeFromIndex, sortIndexRows, searchScore, searchCandidateEntries, searchTokens, effectiveStatus, nextAiringLive };
 
-// Preload the search/schedule indexes at process start so the first
-// airing/search query is warm (cold parse measured ~4 s).
+// Preload the search/schedule indexes and DB tuning at process start so the
+// first airing/search query is warm (cold parse measured ~4 s).
 export async function warmup() {
-  await Promise.allSettled([getSearchIndex(), getScheduleIndex()]);
+  try { ensureSchema(); } catch { /* schema builds lazily on first query */ }
+  await Promise.allSettled([dbClient(), getSearchIndex(), getScheduleIndex()]);
 }
